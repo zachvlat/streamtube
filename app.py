@@ -1,6 +1,8 @@
 import base64
 import calendar
+import datetime
 import csv
+import math
 import functools
 import glob
 import hmac
@@ -249,9 +251,23 @@ def init_db():
         c.execute("CREATE INDEX IF NOT EXISTS history_watched ON history(watched_at DESC)")
         c.execute("""INSERT OR IGNORE INTO history SELECT v.id, v.title, v.channel_id, ch.title, COALESCE(p.updated, 0)
             FROM videos v JOIN channels ch ON ch.id=v.channel_id LEFT JOIN progress p ON p.id=v.id WHERE v.watched=1""")
+        c.execute("""CREATE TABLE IF NOT EXISTS video_meta(
+            id TEXT PRIMARY KEY, cid TEXT, ctitle TEXT, title TEXT, dur REAL, vtype TEXT, updated REAL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS playback(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, vid TEXT, sid TEXT, seq INTEGER,
+            played REAL, pos REAL, dur REAL, vtype TEXT, cid TEXT, day TEXT, hour INTEGER, at REAL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS playback_at ON playback(at DESC)")
+        c.execute("CREATE INDEX IF NOT EXISTS playback_vid ON playback(vid, at)")
+        c.execute("CREATE INDEX IF NOT EXISTS playback_dedup ON playback(sid, seq)")
+        c.execute("""CREATE TABLE IF NOT EXISTS sponsor_skips(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, vid TEXT, sid TEXT, seq INTEGER,
+            category TEXT, skipped REAL, start REAL, end REAL, at REAL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS sponsor_skips_at ON sponsor_skips(at DESC)")
+        c.execute("CREATE INDEX IF NOT EXISTS sponsor_skips_dedup ON sponsor_skips(sid, seq)")
 
 
 VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+VIDEO_TYPES = ("regular", "short", "live")
 progress = {}
 
 
@@ -271,10 +287,65 @@ def finished(pos, dur):
     return dur > 0 and (pos >= dur * 0.95 or (dur >= 10 and dur - pos < 10))
 
 
-def save_progress(vid, pos, dur):
-    progress[vid] = (pos, dur)
-    with db_lock, db() as c:
-        c.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?,?)", (vid, pos, dur, time.time()))
+def clean_num(x, hi=1e9):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    return min(max(v, 0.0), hi) if v == v and v != float("inf") else 0.0
+
+
+def video_type(vtype="", short=False, live=False):
+    return vtype if vtype in VIDEO_TYPES else "live" if live else "short" if short else "regular"
+
+
+def save_video_meta(c, vid, cid="", ctitle="", title="", dur=0, vtype=""):
+    row = c.execute("SELECT * FROM video_meta WHERE id=?", (vid,)).fetchone()
+    old = dict(row) if row else {}
+    known = lambda k, v: v if v else old.get(k) or ""
+    dur = clean_num(dur) or old.get("dur") or 0
+    c.execute("INSERT OR REPLACE INTO video_meta VALUES(?,?,?,?,?,?,?)", (
+        vid, known("cid", cid), known("ctitle", ctitle), known("title", title),
+        dur, known("vtype", vtype), time.time()))
+
+
+def record_playback(c, vid, sid, seq, played, pos, dur, vtype, cid, ctitle, title):
+    played = clean_num(played, 3600)
+    if played <= 0:
+        return
+    now = time.time()
+    local = time.localtime(now)
+    dur = clean_num(dur)
+    pos = clean_num(pos)
+    meta = c.execute("SELECT * FROM video_meta WHERE id=?", (vid,)).fetchone()
+    sm = search_meta.get(vid) or {}
+    cid = cid or (meta["cid"] if meta else "") or sm.get("channel_id") or ""
+    ctitle = ctitle or (meta["ctitle"] if meta else "") or sm.get("ctitle") or ""
+    title = title or (meta["title"] if meta else "") or sm.get("title") or ""
+    dur = dur or (meta["dur"] if meta else 0) or sm.get("duration") or 0
+    vtype = (vtype if vtype in VIDEO_TYPES else
+             "live" if sm.get("live") else
+             "short" if sm.get("short") else
+             meta["vtype"] if meta and meta["vtype"] in VIDEO_TYPES else "regular")
+    if not CHANNEL_ID_RE.fullmatch(cid or ""):
+        cid = ""
+    save_video_meta(c, vid, cid, ctitle, title, dur, vtype)
+    c.execute("INSERT INTO playback(vid,sid,seq,played,pos,dur,vtype,cid,day,hour,at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+              (vid, sid, seq, played, pos, dur, vtype, cid,
+               time.strftime("%Y-%m-%d", local), local.tm_hour, now))
+
+
+def record_skip(c, vid, sid, seq, category, skipped, start, end):
+    category = re.sub(r"[^a-z_]", "", (category or "").lower())[:32]
+    if not category:
+        return
+    skipped = clean_num(skipped, 3600)
+    if skipped <= 0:
+        skipped = max(0.0, clean_num(end, 3600) - clean_num(start, 3600))
+    if skipped <= 0:
+        return
+    c.execute("INSERT INTO sponsor_skips(vid,sid,seq,category,skipped,start,end,at) VALUES(?,?,?,?,?,?,?,?)",
+              (vid, sid, seq, category, skipped, clean_num(start, 3600), clean_num(end, 3600), time.time()))
 
 
 def load_yt_state():
@@ -1195,6 +1266,64 @@ dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:24px}
 .cm img{height:18px;width:18px;vertical-align:-4px}
 .cm.paid{margin:4px 8px;border-radius:8px;padding:6px 10px;color:#fff;background:var(--paid,#1565c0)}
 .cm.paid .an{color:#ffffffcc}
+.ins{max-width:1280px;margin:0 auto}
+.ihead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:20px 0 8px}
+.ihead h1{font-size:24px;margin:0}
+.ihead .sub{white-space:normal}
+.icards{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px;margin-top:12px}
+.icard{background:var(--chip);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:4px;min-width:0;
+ transition:background .2s,transform .2s}
+.icard:hover{background:var(--chip-h);transform:translateY(-1px)}
+.icard .k{font-size:12px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.icard .v{font-size:21px;font-weight:700;letter-spacing:-.4px;font-variant-numeric:tabular-nums;line-height:1.25}
+.icard .m{font-size:12px;color:var(--mut)}
+.icard .up{color:#2ba640}.icard .dn{color:#f44}
+.ipanel{background:var(--chip);border-radius:14px;padding:16px;margin-top:12px}
+.ipanel h2{font-size:17px;margin:0 0 4px}
+.ipanel .sub{white-space:normal;margin-bottom:12px}
+.ihint{font-size:12px;color:var(--mut);margin-top:8px}
+.ichart{width:100%;height:auto;display:block;overflow:visible}
+.ichart text{font:11px Roboto,Arial,sans-serif;fill:var(--mut)}
+.ichart .gridline{stroke:var(--line);stroke-width:1}
+.ichart .bar{fill:var(--acc);transition:opacity .15s;pointer-events:none}
+.ichart .hit{fill:transparent;cursor:crosshair}
+.ichart .hit:hover{fill:var(--hover)}
+.idist{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
+.idonut{width:132px;height:132px;flex:none}
+.idonut text{font-size:5px;fill:var(--fg);font-weight:700}
+.ilegend{flex:1;min-width:220px;display:flex;flex-direction:column;gap:8px}
+.ilerow{display:flex;align-items:center;gap:10px;font-size:13px;min-width:0}
+.idot{width:10px;height:10px;border-radius:50%;flex:none}
+.ilerow b{margin-left:auto;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ilerow span.pct{color:var(--mut);width:46px;text-align:right;font-variant-numeric:tabular-nums}
+.hmw{overflow-x:auto;scrollbar-width:thin;padding-bottom:4px}
+.hmg{display:grid;grid-template-columns:38px repeat(24,minmax(22px,1fr));gap:3px;min-width:640px}
+.hmh{font-size:10px;color:var(--mut);text-align:center;padding:2px 0;border-radius:4px}
+.hmh.peak{background:var(--acc);color:#fff;font-weight:700}
+.hmd{font-size:11px;color:var(--mut);display:flex;align-items:center;justify-content:flex-end;padding-right:4px}
+.hmc{height:20px;border-radius:4px;background:var(--chip-h);position:relative;cursor:crosshair;transition:transform .12s}
+.hmc i{position:absolute;inset:0;border-radius:4px;background:var(--acc);opacity:var(--a,0)}
+.hmc:hover{transform:scale(1.12);z-index:1}
+.hmc.peakh{box-shadow:inset 0 0 0 1px var(--acc)}
+.ihgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:10px}
+.irow{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--line);min-width:0}
+.irow:last-child{border-bottom:0}
+.inum{width:20px;color:var(--mut);font-size:12px;text-align:right;flex:none;font-variant-numeric:tabular-nums}
+.iname{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.iname b{font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.iname .sub{font-size:12px}
+.ival{font-size:13px;font-weight:500;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right}
+.ipct{width:52px;font-size:12px;color:var(--mut);text-align:right;font-variant-numeric:tabular-nums}
+.iscols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr));gap:12px;margin-top:12px}
+.sbar{display:flex;align-items:center;gap:10px;margin:8px 0;font-size:13px}
+.sbar .sl{width:130px;flex:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sbar .st{flex:1;height:10px;border-radius:5px;background:var(--chip-h);overflow:hidden}
+.sbar .sf{height:100%;border-radius:5px;background:var(--acc);transition:width .3s}
+.sbar .sv{width:92px;text-align:right;flex:none;font-variant-numeric:tabular-nums;color:var(--mut)}
+#itip{position:fixed;z-index:40;pointer-events:none;opacity:0;transition:opacity .12s;background:var(--inv);
+ color:var(--inv-fg);padding:6px 10px;border-radius:8px;font-size:12px;white-space:nowrap;box-shadow:0 4px 16px #0003}
+#itip.on{opacity:1}
+.iempty{color:var(--mut);font-size:13px;padding:12px 0;text-align:center}
 """
 
 PWA_CSS = """
@@ -1223,6 +1352,8 @@ const T=document.getElementById('toast');
 if(T.textContent.trim())toast(T.textContent,6000);
 if(location.search.includes('msg=')){const u=new URL(location);u.searchParams.delete('msg');history.replaceState(null,'',u)}
 const V=document.getElementById('vid'),AP=document.getElementById('ap');
+const PB=V?{sid:crypto.randomUUID?crypto.randomUUID():Date.now()+Math.random().toString(36).slice(2),
+ seq:0,pend:0,wlast:-1,save:()=>{}}:null;
 if(AP){AP.checked=AP_DEFAULT;AP.onchange=()=>fetch('/autoplay',{method:'POST',body:new URLSearchParams({on:AP.checked?'1':'0'})})}
 function pane(i){document.querySelectorAll('.secondary .pane').forEach((p,j)=>p.hidden=i!==j);
   document.querySelectorAll('.tabsw .chip').forEach((c,j)=>c.classList.toggle('on',i===j))}
@@ -1245,8 +1376,12 @@ async function sponsorblock(id){
     const r=await fetch('https://sponsor.ajay.app/api/skipSegments/'+h.slice(0,4)+'?categories='+encodeURIComponent(JSON.stringify(SBC)));
     if(!r.ok)return;
     const segs=((await r.json()).find(x=>x.videoID===id)||{segments:[]}).segments.filter(s=>s.actionType==='skip');
-    V.addEventListener('timeupdate',()=>{for(const {segment:[a,b]} of segs)
-      if(NOW()>=a&&NOW()<b-0.3){seekTo(b);toast('Skipped sponsor segment')}});
+    V.addEventListener('timeupdate',()=>{for(const {segment:[a,b],category} of segs)
+      if(!V.paused&&NOW()>=a&&NOW()<b-0.3){
+        if(PB){PB.save();PB.wlast=-1;
+          navigator.sendBeacon('/sponsorblock',new URLSearchParams({id:V.dataset.id,sid:PB.sid,seq:++PB.seq,
+            category:category||'',skipped:(b-a).toFixed(2),start:a,end:b}))}
+        seekTo(b);toast('Skipped sponsor segment')}});
   }catch(e){}}
 let OFF=V?+V.dataset.off||0:0;
 const MUX=()=>V.dataset.mux==='1';
@@ -1254,6 +1389,7 @@ const NOW=()=>OFF+V.currentTime;
 const DUR=()=>MUX()||!isFinite(V.duration)?(+V.dataset.dur||V.duration):V.duration;
 function load(q,t,playing){
   const o=document.querySelector('#q option[value="'+CSS.escape(q)+'"]'),m=!!(o&&o.dataset.mux);
+  if(PB)PB.wlast=-1;
   V.dataset.mux=m?'1':'0';V.dataset.q=q;OFF=m?Math.floor(t):0;
   V.src='/media/'+encodeURIComponent(V.dataset.id)+'?q='+encodeURIComponent(q)+(m&&OFF?'&t='+OFF:'');
   if(m&&OFF)landing(q,OFF);
@@ -1265,6 +1401,7 @@ async function landing(q,t){
     if(V.dataset.q===q&&OFF===t)OFF=j.k}catch(e){}}
 if(V&&MUX()&&OFF)landing(V.dataset.q,OFF);
 function seekTo(t){const d=DUR();t=Math.max(0,isFinite(d)&&d?Math.min(t,d-1):t);
+  if(PB)PB.wlast=-1;
   if(MUX())load(V.dataset.q,t,!V.paused);else V.currentTime=t}
 function unmute(){if(V.muted){V.muted=false;if(!V.volume)V.volume=1}}
 if(V){
@@ -1276,9 +1413,20 @@ if(V){
   const start=+V.dataset.start||0;
   if(start)V.addEventListener('loadedmetadata',()=>{if(isFinite(V.duration))V.currentTime=start},{once:true});
   let last=-10;
-  const save=()=>{const d=DUR();if(!isFinite(d)||!d)return;
-    navigator.sendBeacon('/progress',new URLSearchParams({id:V.dataset.id,pos:V.ended?d:NOW(),dur:d}))};
-  V.addEventListener('timeupdate',()=>{if(Math.abs(NOW()-last)>=5){last=NOW();save()}});
+  const save=()=>{
+    const d=DUR(),dur=isFinite(d)&&d>0?d:0,dt=V.dataset;
+    PB.wlast=-1;
+    const p={id:dt.id,sid:PB.sid,seq:++PB.seq,pos:V.ended?dur:NOW(),played:PB.pend.toFixed(2),
+      cid:dt.cid||'',ctitle:dt.ctitle||'',title:dt.title||'',type:dt.type||''};
+    PB.pend=0;
+    if(dur>0)p.dur=dur;
+    navigator.sendBeacon('/progress',new URLSearchParams(p))};
+  PB.save=save;
+  const bump=()=>{
+    const t=NOW();
+    if(!V.paused&&PB.wlast>=0){const d=t-PB.wlast;if(d>0&&d<8)PB.pend+=d}
+    PB.wlast=V.paused?-1:t};
+  V.addEventListener('timeupdate',()=>{bump();if(Math.abs(NOW()-last)>=5){last=NOW();save()}});
   V.addEventListener('pause',save);
   addEventListener('pagehide',save);
   V.addEventListener('ended',()=>{save();const n=document.querySelector('.plpanel .nextup')||document.querySelector('.secondary .pane:not([hidden]) .compact');
@@ -1393,6 +1541,7 @@ ICONS = {
     "mute": "M3 9v6h4l5 5V4L7 9zm13.6 3l2.9-2.9-1.4-1.4-2.9 2.9-2.9-2.9-1.4 1.4 2.9 2.9-2.9 2.9 1.4 1.4 2.9-2.9 2.9 2.9 1.4-1.4z",
     "fs": "M5 5h5v2H7v3H5zm9 0h5v5h-2V7h-3zM5 14h2v3h3v2H5zm12 3v-3h2v5h-5v-2z",
     "history": "M12 3a9 9 0 1 1-9 9h2a7 7 0 1 0 2.05-4.95L9 9H3V3l2.64 2.64A9 9 0 0 1 12 3zm-1 4h2v4.6l3.5 2.1-1 1.7L11 12.7z",
+    "insights": "M4 20h16v2H4zm2-8h3v7H6zm5-8h3v15h-3zm5 5h3v10h-3z",
     "live": "M12 10a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM7.8 7.8l1.4 1.4a4 4 0 0 0 0 5.6l-1.4 1.4a6 6 0 0 1 0-8.4zm8.4 0a6 6 0 0 1 0 8.4"
             "l-1.4-1.4a4 4 0 0 0 0-5.6zM5 5l1.4 1.4a8 8 0 0 0 0 11.2L5 19A10 10 0 0 1 5 5zm14 0a10 10 0 0 1 0 14l-1.4-1.4"
             "a8 8 0 0 0 0-11.2z",
@@ -1486,6 +1635,7 @@ def page(body, flash="", active="", title="StreamTube", search="", kind=""):
     side = (item("/", "home", icon("home"), "Home") + item("/foryou", "foryou", icon("foryou"), "For you")
             + item("/live", "live", icon("live"), "Live", bool(live_now))
             + item("/channels", "channels", icon("list"), "Channels") + item("/history", "history", icon("history"), "History")
+            + item("/insights", "insights", icon("insights"), "Viewing insights")
             + item("/settings", "settings", icon("settings"), "Settings"))
     chans = sorted(chans, key=lambda r: r["id"] not in live_now)
     side += "<div class=ext><hr>" + item("/playlists", "playlists", icon("list"), "Your playlists")
@@ -1504,6 +1654,8 @@ def page(body, flash="", active="", title="StreamTube", search="", kind=""):
     cats = [] if settings()["sponsor"] == "off" else settings()["sponsor"].split(",")
     js = (JS.replace("__AP_DEFAULT__", "true" if settings()["autoplay"] else "false")
             .replace("__SB_CATS__", json.dumps([c for c in cats if c])))
+    if active == "insights":
+        js += INSIGHTS_JS
     return f"""<!doctype html><html lang=en class="{kind}"><head><meta charset=utf-8>
 <link rel=icon href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='12' fill='%23ff0033'/%3E%3Cpath d='M9 6l9 6-9 6z' fill='%23fff'/%3E%3C/svg%3E">
 <meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>{esc(title)}</title>
@@ -2115,6 +2267,9 @@ def yt_watch_data(vid):
                     "live": bool(dig(mf, "liveBroadcastDetails", "isLiveNow")), "query": None, "watched": True,
                     "short": bool(mf.get("isShortsEligible"))}
             cache_put(search_meta, vid, info, 2000)
+            with db_lock, db() as c:
+                save_video_meta(c, vid, cid, info["ctitle"], info["title"], info["duration"],
+                                video_type("", info["short"], info["live"]))
 
         related = []
         sections = dig(data, "contents", "twoColumnWatchNextResults", "secondaryResults", "secondaryResults", "results") or []
@@ -2299,6 +2454,344 @@ def history_page():
     return "<div class=grid>" + "".join(out) + "</div>"
 
 
+INSIGHT_RANGES = (("7", "Last 7 days", 7), ("30", "Last 30 days", 30),
+                  ("90", "Last 90 days", 90), ("365", "Last year", 365))
+DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+TYPE_LABELS = (("regular", "Regular videos", "var(--acc)"),
+               ("short", "Shorts", "var(--link)"),
+               ("live", "Live streams", "#f9ab00"))
+SB_LABELS = {"sponsor": "Sponsor", "selfpromo": "Self-promotion",
+             "interaction": "Interaction Reminder", "intro": "Intro", "outro": "Outro",
+             "music_offtopic": "Music offtopic", "poi_highlight": "POI Highlight",
+             "filler": "Filler", "bumpers": "Bumpers", "exclusive": "Exclusive"}
+
+INSIGHTS_JS = """const IT=document.createElement('div');IT.id='itip';document.body.appendChild(IT);
+document.addEventListener('pointermove',e=>{const el=e.target instanceof Element?e.target.closest('[data-tip]'):null;
+  if(!el){IT.classList.remove('on');return}
+  IT.textContent=el.getAttribute('data-tip');IT.classList.add('on');
+  IT.style.left=Math.max(6,Math.min(innerWidth-IT.offsetWidth-8,e.clientX+14))+'px';
+  IT.style.top=Math.max(6,e.clientY-IT.offsetHeight-12)+'px'});
+document.addEventListener('pointerleave',()=>IT.classList.remove('on'));"""
+
+
+def ifmt_dur(sec):
+    s = int(round(max(0, sec or 0)))
+    h, m, x = s // 3600, s % 3600 // 60, s % 60
+    return f"{h}h {m:02d}m" if h else f"{m}m {x:02d}s" if m else f"{x}s"
+
+
+def ifmt_short_dur(sec):
+    s = int(round(max(0, sec or 0)))
+    h, m = s // 3600, s % 3600 // 60
+    return f"{h}h" if h else f"{m}m" if m else f"{s}s"
+
+
+def insight_chan(cid, ctitle, chans, cavatars):
+    name = ctitle or (chans.get(cid, {}).get("title") if cid else None) or "Unknown channel"
+    img = (chans.get(cid, {}).get("avatar") or cavatars.get(cid)) if cid else None
+    return avatar(cid or "", name, 28, img)
+
+
+def insights_data(days):
+    """Derive all viewing insights from recorded playback and SponsorBlock skips."""
+    now = time.time()
+    today = datetime.date.today()
+    start_date = today - datetime.timedelta(days=days - 1)
+    start = time.mktime(start_date.timetuple())
+    prev_start = time.mktime((start_date - datetime.timedelta(days=days)).timetuple())
+    day_list = [start_date + datetime.timedelta(days=i) for i in range(days)]
+    daily = {d.isoformat(): 0.0 for d in day_list}
+    hour_day = [[0.0] * 24 for _ in range(7)]
+    hour_total = [0.0] * 24
+    types = {k: 0.0 for k, _, _ in TYPE_LABELS}
+    chans_agg, vids = {}, {}
+    with db() as c:
+        rows = c.execute("SELECT * FROM playback WHERE at>=? AND at<?", (start, now + 1)).fetchall()
+        prev_total = c.execute("SELECT COALESCE(SUM(played),0) FROM playback WHERE at>=? AND at<?",
+                               (prev_start, start)).fetchone()[0]
+        skips = c.execute("SELECT * FROM sponsor_skips WHERE at>=? AND at<?", (start, now + 1)).fetchall()
+        vmeta = {r["id"]: dict(r) for r in c.execute("SELECT * FROM video_meta")}
+        chans = {r["id"]: dict(r) for r in c.execute("SELECT id,title,avatar FROM channels")}
+        cavatars = {r["id"]: r["url"] for r in c.execute("SELECT id,url FROM channel_avatars")}
+        first_pb = dict(c.execute("SELECT cid,MIN(at) FROM playback WHERE cid!='' GROUP BY cid"))
+        first_hi = dict(c.execute("SELECT channel_id,MIN(watched_at) FROM history WHERE channel_id!='' GROUP BY channel_id"))
+    for r in rows:
+        p = clean_num(r["played"])
+        day = r["day"]
+        hour = int(r["hour"] or 0) % 24
+        vtype = r["vtype"] if r["vtype"] in types else "regular"
+        cid = r["cid"] or ""
+        vid = r["vid"]
+        mv = vmeta.get(vid, {})
+        sm = search_meta.get(vid) or {}
+        ctitle = (mv.get("ctitle") or sm.get("ctitle")
+                  or (chans.get(cid, {}).get("title") if cid else "") or "Unknown channel")
+        vdur = clean_num(r["dur"]) or clean_num(mv.get("dur")) or clean_num(sm.get("duration"))
+        daily[day] = daily.get(day, 0.0) + p
+        try:
+            wd = datetime.date.fromisoformat(day).weekday()
+        except ValueError:
+            wd = datetime.date.fromtimestamp(r["at"]).weekday()
+        hour_day[wd][hour] += p
+        hour_total[hour] += p
+        types[vtype] += p
+        key = cid or ("name:" + ctitle)
+        ch = chans_agg.setdefault(key, {"cid": cid, "title": ctitle, "played": 0.0,
+                                        "vids": set(), "days": set()})
+        ch["played"] += p
+        ch["vids"].add(vid)
+        ch["days"].add(day)
+        v = vids.setdefault(vid, {"played": 0.0, "pos": 0.0, "dur": vdur, "vtype": vtype,
+                                  "cid": cid, "key": key, "title": mv.get("title") or sm.get("title") or ""})
+        v["played"] += p
+        v["pos"] = max(v["pos"], clean_num(r["pos"]))
+        v["dur"] = v["dur"] or vdur
+    active_days = {d for d, v in daily.items() if v > 0}
+    streak = 0
+    cur = today if today.isoformat() in active_days else today - datetime.timedelta(days=1)
+    while cur.isoformat() in active_days:
+        streak += 1
+        cur -= datetime.timedelta(days=1)
+    cats, saved = {}, 0.0
+    for s in skips:
+        sec = clean_num(s["skipped"])
+        label = SB_LABELS.get(s["category"], (s["category"] or "Other").replace("_", " ").title())
+        entry = cats.setdefault(label, [0.0, 0])
+        entry[0] += sec
+        entry[1] += 1
+        saved += sec
+    known = [v for v in vids.values() if v["dur"] > 0]
+    ratios = [min(1.0, v["pos"] / v["dur"]) for v in known]
+    fin_cnt = sum(1 for v in known if finished(v["pos"], v["dur"]))
+    prog_cnt = sum(1 for v in known if not finished(v["pos"], v["dur"]) and v["pos"] / v["dur"] >= 0.10)
+    aban_cnt = sum(1 for v in known if not finished(v["pos"], v["dur"]) and v["pos"] / v["dur"] < 0.10)
+    comp_rows = []
+    by_key = {}
+    for v in known:
+        by_key.setdefault(v["key"], []).append(v)
+    for key, cv in by_key.items():
+        if len(cv) >= 2:
+            done = sum(1 for v in cv if finished(v["pos"], v["dur"]))
+            comp_rows.append((chans_agg[key], done, len(cv), done / len(cv) * 100))
+    comp_rows.sort(key=lambda x: (-x[3], -x[2]))
+    disc = []
+    for ch in chans_agg.values():
+        cid = ch["cid"]
+        if not cid:
+            continue
+        firsts = [t for t in (first_pb.get(cid), first_hi.get(cid)) if t]
+        if not firsts:
+            continue
+        earliest = min(firsts)
+        if earliest >= start:
+            disc.append((ch, datetime.date.fromtimestamp(earliest).isoformat(), earliest))
+    disc.sort(key=lambda x: x[2], reverse=True)
+    periods = [("Night", "00:00–05:00", sum(hour_total[0:5])),
+               ("Morning", "05:00–12:00", sum(hour_total[5:12])),
+               ("Afternoon", "12:00–17:00", sum(hour_total[12:17])),
+               ("Evening", "17:00–24:00", sum(hour_total[17:24]))]
+    return {"rows": rows, "days": days, "day_list": day_list, "daily": daily,
+            "total": sum(daily.values()), "prev_total": prev_total, "active_days": active_days,
+            "streak": streak, "types": types, "hour_day": hour_day, "hour_total": hour_total,
+            "periods": periods, "peak_hour": max(range(24), key=lambda h: hour_total[h]) if sum(daily.values()) else -1,
+            "chans": chans_agg, "vids": vids, "avg_comp": sum(ratios) / len(ratios) * 100 if ratios else 0.0,
+            "fin": fin_cnt, "prog": prog_cnt, "aban": aban_cnt, "unknown_dur": len(vids) - len(known),
+            "comp_rows": comp_rows, "disc": disc, "cats": cats, "saved": saved,
+            "skip_count": len(skips), "chans_meta": chans, "avatars": cavatars}
+
+
+def _i_card(label, value, meta="", cls=""):
+    return (f'<div class=icard><span class=k>{esc(label)}</span><span class="v {cls}">{esc(value)}</span>'
+            + (f'<span class=m>{esc(meta)}</span>' if meta else "") + '</div>')
+
+
+def _i_row(ch, chans, avatars, primary, secondary, rank=""):
+    rank_html = f'<span class=inum>{rank}</span>' if rank else ""
+    return (f'<div class=irow>{rank_html}{insight_chan(ch["cid"], ch["title"], chans, avatars)}'
+            f'<div class=iname><b title="{esc(ch["title"])}">{esc(ch["title"])}</b>'
+            f'<span class=sub>{esc(secondary)}</span></div>'
+            f'<div class=ival>{esc(primary)}</div></div>')
+
+
+def _insights_timeline(day_list, daily):
+    W, H, L, T, B = 1000, 180, 52, 12, 28
+    ph, pw = H - T - B, W - L - 12
+    top = max(daily.values()) * 1.1 or 60
+    n = len(day_list)
+    step = pw / n
+    bw = max(1.0, step * (0.72 if n <= 30 else 0.9))
+    out = [f'<svg class=ichart viewBox="0 0 {W} {H}" role=img aria-label="Daily viewing time">']
+    for f in (0, 0.5, 1):
+        y = T + ph * (1 - f)
+        out.append(f'<line class=gridline x1={L} y1={y:.1f} x2={W-12} y2={y:.1f}/>')
+        out.append(f'<text x={L-6} y={y+4:.1f} text-anchor=end>{ifmt_short_dur(top*f)}</text>')
+    for i, d in enumerate(day_list):
+        v = daily.get(d.isoformat(), 0.0)
+        x = L + i * step
+        h = v / top * ph if v > 0 else 0
+        tip = f'{fmt_date(d.isoformat())} · {ifmt_dur(v)}'
+        out.append(f'<rect class=hit x={x:.1f} y={T} width={step:.1f} height={ph} data-tip="{esc(tip)}"/>')
+        if v > 0:
+            out.append(f'<rect class=bar x={x+(step-bw)/2:.1f} y={T+ph-h:.1f} '
+                       f'width={bw:.1f} height={max(1.5,h):.1f} rx=2/>')
+        else:
+            out.append(f'<rect x={x+(step-bw)/2:.1f} y={T+ph-1:.1f} width={bw:.1f} height=1 '
+                       'rx=.5 fill=var(--line)/>')
+        show = (n <= 7) or (n <= 30 and i % 5 == 0) or (n > 30 and (i == 0 or d.day == 1 or i == n - 1))
+        if show:
+            lbl = d.strftime("%a %d") if n <= 7 else d.strftime("%d %b") if n <= 30 else d.strftime("%b")
+            out.append(f'<text x={x+step/2:.1f} y={H-8} text-anchor=middle>{lbl}</text>')
+    out.append('</svg>')
+    return "".join(out)
+
+
+def _insights_donut(types, total):
+    C = 2 * math.pi * 16
+    parts, off = [], 0.0
+    for key, label, color in TYPE_LABELS:
+        v = types.get(key, 0)
+        if v <= 0 or total <= 0:
+            continue
+        seg = v / total * C
+        tip = f'{label}: {ifmt_dur(v)} ({v/total*100:.1f}%)'
+        parts.append(f'<circle cx=21 cy=21 r=16 fill=none stroke="{color}" stroke-width=6 '
+                     f'stroke-dasharray="{seg:.2f} {C-seg:.2f}" stroke-dashoffset="{-off:.2f}" '
+                     f'transform="rotate(-90 21 21)" data-tip="{esc(tip)}"/>')
+        off += seg
+    return ('<svg class=idonut viewBox="0 0 42 42" role=img aria-label="Content distribution">'
+            '<circle cx=21 cy=21 r=16 fill=none stroke="var(--chip-h)" stroke-width=6/>'
+            + "".join(parts)
+            + f'<text x=21 y=22 text-anchor=middle dominant-baseline=central>{ifmt_short_dur(total)}</text></svg>')
+
+
+def _insights_heatmap(hour_day, hour_total, total):
+    mx = max(max(r) for r in hour_day) or 0
+    peak = max(range(24), key=lambda h: hour_total[h]) if total > 0 else -1
+    out = ['<div class=hmw><div class=hmg><div></div>']
+    for h in range(24):
+        lbl = f"{h:02d}" if h % 2 == 0 or h == peak else ""
+        cls = "hmh peak" if h == peak else "hmh"
+        out.append(f'<div class={cls} title="Hour {h:02d}:00">{lbl}</div>')
+    for d in range(7):
+        out.append(f'<div class=hmd>{DAY_NAMES[d]}</div>')
+        for h in range(24):
+            v = hour_day[d][h]
+            a = 0 if mx <= 0 or v <= 0 else 0.12 + 0.88 * (v / mx) ** 0.6
+            tip = f'{DAY_NAMES[d]} {h:02d}:00–{(h+1)%24:02d}:00 · {ifmt_dur(v)}'
+            cls = "hmc" + (" peakh" if h == peak else "")
+            out.append(f'<div class={cls} data-tip="{esc(tip)}"><i style="--a:{a:.2f}"></i></div>')
+    out.append('</div></div>')
+    return "".join(out)
+
+
+def insights_page(q):
+    days = 30
+    for key, _, d in INSIGHT_RANGES:
+        if q.get("range") == key:
+            days = d
+    D = insights_data(days)
+    tabs = "".join(f'<a class="chip{" on" if days == d else ""}" href="/insights?range={key}">{label}</a>'
+                   for key, label, d in INSIGHT_RANGES)
+    head = (f'<div class=ihead><div><h1>Viewing insights</h1>'
+            f'<div class=sub>Your actual playback activity, channels and SponsorBlock savings</div></div>'
+            f'<div class=chips>{tabs}</div></div>')
+    if not D["rows"]:
+        return ('<div class=ins>' + head +
+                '<div class="ipanel iempty" style="padding:42px 16px"><h2 style="margin-bottom:6px">'
+                'No viewing activity in this period</h2>Insights are calculated from real playback as you watch '
+                'videos in StreamTube. Nothing is estimated or filled in.</div></div>')
+    total, prev = D["total"], D["prev_total"]
+    chg = (total - prev) / prev * 100 if prev > 0 else None
+    chg_cls = ("up" if chg >= 0 else "dn") if chg is not None else ""
+    body = '<div class=ins>' + head + '<div class=icards>' + "".join([
+        _i_card("Total viewing time", ifmt_dur(total), f"over {days} days"),
+        _i_card("Viewing time change", f"{'+' if chg >= 0 else ''}{chg:.1f}%" if chg is not None else "—",
+                (f"vs previous {days} days" if chg is not None else "No previous period data"), chg_cls),
+        _i_card("Daily average", ifmt_dur(total / days), "per calendar day"),
+        _i_card("Unique videos", str(len(D["vids"])), "distinct videos played"),
+        _i_card("Active days", f"{len(D['active_days'])} / {days}", "days with playback"),
+        _i_card("Current streak", f"{D['streak']} {'day' if D['streak'] == 1 else 'days'}", "consecutive days"),
+        _i_card("Time saved", ifmt_dur(D["saved"]), f"{D['skip_count']} SponsorBlock skips"),
+    ]) + '</div>'
+    body += ('<div class=ipanel><h2>Viewing over time</h2>'
+             '<div class=sub>Daily playback time · hover a day for the exact duration</div>'
+             + _insights_timeline(D["day_list"], D["daily"]) + '</div>')
+    chans, avatars = D["chans_meta"], D["avatars"]
+    dist_rows = "".join(
+        f'<div class=ilerow><span class=idot style=background:{color}></span>{esc(label)}'
+        f'<b>{D["types"].get(key, 0) / 3600:.1f}h</b><span class=pct>'
+        f'{D["types"].get(key, 0) / total * 100:.0f}%</span></div>'
+        for key, label, color in TYPE_LABELS)
+    body += '<div class=iscols>'
+    body += ('<div class=ipanel><h2>Content distribution</h2>'
+             '<div class=sub>Actual playback time by video type</div><div class=idist>'
+             + _insights_donut(D["types"], total) + f'<div class=ilegend>{dist_rows}</div></div></div>')
+    body += ('<div class=ipanel><h2>Video watching behavior</h2>'
+             '<div class=sub>How you consume individual videos</div><div class=icards>'
+             + _i_card("Average completion", f'{D["avg_comp"]:.0f}%', "of video duration")
+             + _i_card("Videos finished", str(D["fin"]), "≥95% or final 10s")
+             + _i_card("Left in progress", str(D["prog"]), "10–95% watched")
+             + _i_card("Quickly abandoned", str(D["aban"]), "under 10% watched")
+             + '</div><div class=ihint>Each video is counted once, using its furthest playback position.'
+             + (f' {D["unknown_dur"]} video(s) without a known duration were excluded.'
+                if D["unknown_dur"] else '') + '</div></div>')
+    body += '</div>'
+    peak = D["peak_hour"]
+    peak_note = (f'Peak viewing hour: <b>{peak:02d}:00–{(peak+1)%24:02d}:00</b> '
+                 f'({ifmt_dur(D["hour_total"][peak])} total)' if peak >= 0 else '')
+    rhythm = ('<div class=ipanel><h2>Viewing rhythm</h2>'
+              '<div class=sub>Playback intensity by day of the week and hour of the day</div>'
+              + _insights_heatmap(D["hour_day"], D["hour_total"], total)
+              + (f'<div class=ihint>{peak_note}</div>' if peak_note else '')
+              + '<div class=ihgrid>' + "".join(
+                  _i_card(name, ifmt_dur(sec), span) for name, span, sec in D["periods"]) + '</div></div>')
+    body += rhythm
+    top_ch = sorted(D["chans"].values(), key=lambda c: -c["played"])[:10]
+    freq_ch = sorted(D["chans"].values(), key=lambda c: (-len(c["days"]), -c["played"]))[:10]
+    body += '<div class=iscols>'
+    body += ('<div class=ipanel><h2>Top channels</h2>'
+             '<div class=sub>Ranked by actual playback time</div>'
+             + ("".join(_i_row(ch, chans, avatars, ifmt_dur(ch["played"]),
+                               f'{len(ch["vids"])} video{"s" if len(ch["vids"]) != 1 else ""} watched', i)
+                        for i, ch in enumerate(top_ch, 1))
+                or '<div class=iempty>No channel playback recorded.</div>') + '</div>')
+    body += ('<div class=ipanel><h2>Most frequently watched channels</h2>'
+             '<div class=sub>Channels visited on the most distinct days</div>'
+             + ("".join(_i_row(ch, chans, avatars, ifmt_dur(ch["played"]),
+                               f'{len(ch["days"])} active day{"s" if len(ch["days"]) != 1 else ""}', i)
+                        for i, ch in enumerate(freq_ch, 1))
+                or '<div class=iempty>No channel playback recorded.</div>') + '</div>')
+    body += '</div>'
+    body += '<div class=iscols>'
+    body += ('<div class=ipanel><h2>Channel completion rates</h2>'
+             '<div class=sub>Channels with at least two watched videos</div>'
+             + ("".join(_i_row(ch, chans, avatars, f"{rate:.0f}%", f"{done} of {n} completed")
+                        for ch, done, n, rate in D["comp_rows"][:10])
+                or '<div class=iempty>Watch at least two videos from a channel with a known duration to see '
+                   'completion rates.</div>') + '</div>')
+    body += ('<div class=ipanel><h2>New channel discoveries</h2>'
+             '<div class=sub>First-time channels in this period</div>'
+             + ("".join(_i_row(ch, chans, avatars, ifmt_dur(ch["played"]), f"First watched {fmt_date(day)}")
+                        for ch, day, _ in D["disc"][:10])
+                or '<div class=iempty>No first-time channels in this period.</div>') + '</div>')
+    body += '</div>'
+    cats = sorted(D["cats"].items(), key=lambda kv: -kv[1][0])
+    mx_cat = max((v[1][0] for v in cats), default=0) or 1
+    sb_bars = "".join(
+        f'<div class=sbar title="{esc(name)}: {ifmt_dur(sec)} across {cnt} skip{"s" if cnt != 1 else ""}">'
+        f'<span class=sl>{esc(name)}</span><span class=st><span class=sf style="width:{sec/mx_cat*100:.1f}%"></span></span>'
+        f'<span class=sv>{ifmt_dur(sec)} · {cnt}</span></div>'
+        for name, (sec, cnt) in cats)
+    body += ('<div class=ipanel><h2>SponsorBlock statistics</h2>'
+             '<div class=sub>Time saved by segments actually skipped during playback</div>'
+             + (f'<div class=icards style="max-width:240px">'
+                + _i_card("Total time saved", ifmt_dur(D["saved"]), f'{D["skip_count"]} skipped segments')
+                + '</div>' + sb_bars if cats else
+                '<div class=iempty>No SponsorBlock segments were skipped during this period.</div>')
+             + '</div></div>')
+    return body
+
+
 def channels_page():
     with db() as c:
         rows = c.execute("SELECT id, title, avatar FROM channels ORDER BY title COLLATE NOCASE").fetchall()
@@ -2474,7 +2967,11 @@ def watch_page(q):
         player = f"""<div class=player{' vert' if info.get('short') else ''}>
 <video id=vid src="{src}" data-id="{vid}" data-q="{esc(chosen)}" data-dur="{info.get('duration') or 0}"
  data-mux="{'1' if mux else '0'}" data-off="{start if mux else 0}"
- data-auto="{'1' if default_q == 'auto' else '0'}" data-start="{0 if mux else start}" playsinline preload=metadata></video>
+ data-auto="{'1' if default_q == 'auto' else '0'}" data-start="{0 if mux else start}"
+ data-cid="{esc(info.get('channel_id') or '')}" data-ctitle="{esc(info.get('ctitle') or '')}"
+ data-title="{esc(info.get('title') or '')}"
+ data-type="{'live' if info.get('live') else 'short' if info.get('short') else 'regular'}"
+ playsinline preload=metadata></video>
 <div class=ctl><input class=seek id=seek type=range min=0 max=1000 value=0 step=1>
 <div class=crow>
  <button class=cb id=cplay title="Play/pause (k)"><svg class=i-play viewBox="0 0 24 24"><path d="{ICONS['play']}"/></svg><svg class=i-pause viewBox="0 0 24 24"><path d="{ICONS['pause']}"/></svg></button>
@@ -2694,6 +3191,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.render(channels_page(), q, active="channels", kind="rows")
             if path == "/history":
                 return self.render(history_page(), q, active="history")
+            if path == "/insights":
+                return self.render(insights_page(q), q, active="insights", title="Viewing insights - StreamTube")
             if path == "/settings":
                 return self.render(settings_page(), q, active="settings", kind="rows")
             if path == "/playlists":
@@ -2767,6 +3266,10 @@ class Handler(BaseHTTPRequestHandler):
                 vid = q.get("id", "")
                 with db_lock, db() as c:
                     c.execute("DELETE FROM history WHERE id=?", (vid,))
+                    c.execute("DELETE FROM progress WHERE id=?", (vid,))
+                    c.execute("DELETE FROM video_meta WHERE id=?", (vid,))
+                    c.execute("DELETE FROM playback WHERE vid=?", (vid,))
+                    c.execute("DELETE FROM sponsor_skips WHERE vid=?", (vid,))
                     c.execute("UPDATE videos SET watched=0 WHERE id=?", (vid,))
                 progress.pop(vid, None)
                 return self.redirect("/history", "Removed")
@@ -2794,18 +3297,36 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/progress":
                 vid = q.get("id", "")
                 if VIDEO_ID_RE.fullmatch(vid):
-                    try:
-                        pos, dur = float(q.get("pos", 0)), float(q.get("dur", 0))
-                    except ValueError:
-                        return self.reply(400, b"bad", "text/plain")
-                    save_progress(vid, pos, dur)
-                    if finished(pos, dur):
-                        meta_v = search_meta.get(vid, {})
-                        with db_lock, db() as c:
+                    pos, dur = clean_num(q.get("pos", 0)), clean_num(q.get("dur", 0))
+                    if dur > 0:
+                        progress[vid] = (pos, dur)
+                    sid, seq = q.get("sid", "")[:64], clean_num(q.get("seq"), 1e9)
+                    played = clean_num(q.get("played"), 3600)
+                    cid, ctitle, title = q.get("cid", "")[:128], q.get("ctitle", "")[:200], q.get("title", "")[:300]
+                    vtype = q.get("type", "")[:16]
+                    with db_lock, db() as c:
+                        if dur > 0:
+                            c.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?,?)", (vid, pos, dur, time.time()))
+                        if played > 0 and sid:
+                            record_playback(c, vid, sid, seq, played, pos, dur, vtype, cid, ctitle, title)
+                        if finished(pos, dur):
+                            meta_v = search_meta.get(vid) or {}
+                            hm = c.execute("SELECT cid,ctitle,title FROM video_meta WHERE id=?", (vid,)).fetchone()
                             c.execute("INSERT OR REPLACE INTO history VALUES(?,?,?,?,?)",
-                                      (vid, meta_v.get("title", ""), meta_v.get("channel_id", ""),
-                                       meta_v.get("ctitle", ""), time.time()))
+                                      (vid, title or (hm["title"] if hm else "") or meta_v.get("title", ""),
+                                       cid or (hm["cid"] if hm else "") or meta_v.get("channel_id", ""),
+                                       ctitle or (hm["ctitle"] if hm else "") or meta_v.get("ctitle", ""),
+                                       time.time()))
                             c.execute("UPDATE videos SET watched=1 WHERE id=?", (vid,))
+                return self.reply(204)
+            if path == "/sponsorblock":
+                vid = q.get("id", "")
+                sid = q.get("sid", "")[:64]
+                if VIDEO_ID_RE.fullmatch(vid) and sid and settings()["sponsor"] != "off":
+                    with db_lock, db() as c:
+                        record_skip(c, vid, sid, clean_num(q.get("seq"), 1e9), q.get("category", ""),
+                                    clean_num(q.get("skipped"), 3600),
+                                    clean_num(q.get("start"), 3600), clean_num(q.get("end"), 3600))
                 return self.reply(204)
             if path == "/chat":
                 vid = q.get("id", "")

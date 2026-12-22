@@ -58,6 +58,9 @@ are under **Settings** in the sidebar (stored in the database).
   (News, Music, Gaming, Sports, Radio, Nature, Space) searched in your language for ~30 languages, a country /
   Worldwide switch, and a live search box. **Live chat** next to live streams.
 - **History:** the last 200 videos you watched to the end, with progress bars; remove single entries from the ⋮ menu.
+- **Viewing insights** (`/insights`): personal analytics from actual playback — 7/30/90/365-day ranges, daily viewing
+  time, content mix, viewing rhythm heatmap, channel rankings and completion rates, new channel discoveries, and
+  SponsorBlock time saved.
 - **Themes:** Auto, Light, Dark, Gruvbox, Nord, Solarized, plus custom CSS. Installable as an app (PWA).
 
 ## Rate-limit protection
