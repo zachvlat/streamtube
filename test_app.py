@@ -54,7 +54,7 @@ assert [c[0]["title"] for c in D["comp_rows"]] == ["Alpha Channel"]
 assert [c["title"] for c, _, _ in D["disc"]] == ["Beta Channel", "Gamma"]
 for key, _, _ in app.INSIGHT_RANGES:
     html = app.insights_page({"range": key})
-    assert "Viewing insights" in html and "NaN" not in html and "undefined" not in html
+    assert "<h1>Insights</h1>" in html and "NaN" not in html and "undefined" not in html
     assert "id='itip'" in app.page(html, active="insights")
 empty = os.path.join(tempfile.gettempdir(), "streamtube-insights-empty.db")
 if os.path.exists(empty):

@@ -1308,6 +1308,7 @@ dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:24px}
 .ihgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:10px}
 .irow{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--line);min-width:0}
 .irow:last-child{border-bottom:0}
+a.irow:hover .iname b{text-decoration:underline}
 .inum{width:20px;color:var(--mut);font-size:12px;text-align:right;flex:none;font-variant-numeric:tabular-nums}
 .iname{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
 .iname b{font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1635,7 +1636,7 @@ def page(body, flash="", active="", title="StreamTube", search="", kind=""):
     side = (item("/", "home", icon("home"), "Home") + item("/foryou", "foryou", icon("foryou"), "For you")
             + item("/live", "live", icon("live"), "Live", bool(live_now))
             + item("/channels", "channels", icon("list"), "Channels") + item("/history", "history", icon("history"), "History")
-            + item("/insights", "insights", icon("insights"), "Viewing insights")
+            + item("/insights", "insights", icon("insights"), "Insights")
             + item("/settings", "settings", icon("settings"), "Settings"))
     chans = sorted(chans, key=lambda r: r["id"] not in live_now)
     side += "<div class=ext><hr>" + item("/playlists", "playlists", icon("list"), "Your playlists")
@@ -2607,10 +2608,12 @@ def _i_card(label, value, meta="", cls=""):
 
 def _i_row(ch, chans, avatars, primary, secondary, rank=""):
     rank_html = f'<span class=inum>{rank}</span>' if rank else ""
-    return (f'<div class=irow>{rank_html}{insight_chan(ch["cid"], ch["title"], chans, avatars)}'
+    href = (f'/channel?id={urllib.parse.quote(ch["cid"])}' if ch["cid"]
+            else f'/?search={urllib.parse.quote(ch["title"])}')
+    return (f'<a class=irow href="{esc(href)}">{rank_html}{insight_chan(ch["cid"], ch["title"], chans, avatars)}'
             f'<div class=iname><b title="{esc(ch["title"])}">{esc(ch["title"])}</b>'
             f'<span class=sub>{esc(secondary)}</span></div>'
-            f'<div class=ival>{esc(primary)}</div></div>')
+            f'<div class=ival>{esc(primary)}</div></a>')
 
 
 def _insights_timeline(day_list, daily):
@@ -2692,7 +2695,7 @@ def insights_page(q):
     D = insights_data(days)
     tabs = "".join(f'<a class="chip{" on" if days == d else ""}" href="/insights?range={key}">{label}</a>'
                    for key, label, d in INSIGHT_RANGES)
-    head = (f'<div class=ihead><div><h1>Viewing insights</h1>'
+    head = (f'<div class=ihead><div><h1>Insights</h1>'
             f'<div class=sub>Your actual playback activity, channels and SponsorBlock savings</div></div>'
             f'<div class=chips>{tabs}</div></div>')
     if not D["rows"]:
@@ -3192,7 +3195,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/history":
                 return self.render(history_page(), q, active="history")
             if path == "/insights":
-                return self.render(insights_page(q), q, active="insights", title="Viewing insights - StreamTube")
+                return self.render(insights_page(q), q, active="insights", title="Insights - StreamTube")
             if path == "/settings":
                 return self.render(settings_page(), q, active="settings", kind="rows")
             if path == "/playlists":
