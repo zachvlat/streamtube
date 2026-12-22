@@ -12,7 +12,6 @@ Requires Python 3, ffmpeg, streamlink, and yt-dlp. StreamTube looks for `ffmpeg`
 sudo apt install ffmpeg python3-venv
 python3 -m venv ~/.venvs/streamtube
 ~/.venvs/streamtube/bin/pip install -U streamlink yt-dlp
-cd /mnt/c/Users/zaxos/streamtube
 python3 app.py --port 8765
 ```
 
