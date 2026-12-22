@@ -1,0 +1,43 @@
+# Builds dist\streamtube-windows-x86_64.exe (portable, single file). Nothing is installed system-wide.
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+Set-Location $PSScriptRoot
+$PY_VER = "3.14.11"
+$PY_SHA = "8a4fa1ea5416120d30b6488ac4757cd0ccca3f132e3b7da22d696ccad30090ae"
+$FF_VER = "7.0.2"
+$FF_SHA = "d5308d30872b2739cf53169df61faba8639d39a19b20b91e611c177ef676f64c"
+$B = if ($env:BUILD_DIR) { $env:BUILD_DIR } else { "build-win" }
+New-Item -ItemType Directory -Force $B, dist | Out-Null
+$B = (Resolve-Path $B).Path
+
+function Fetch($url, $out, $sha) {
+    Invoke-WebRequest $url -OutFile $out
+    $got = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
+    if ($got -ne $sha) { throw "checksum mismatch for ${url}: $got" }
+}
+
+if (-not (Test-Path "$B\python\tools\python.exe")) {
+    Fetch "https://api.nuget.org/v3-flatcontainer/python/$PY_VER/python.$PY_VER.nupkg" "$B\python.zip" $PY_SHA
+    Expand-Archive "$B\python.zip" "$B\python" -Force
+}
+if (-not (Test-Path "$B\venv\Scripts\python.exe")) { & "$B\python\tools\python.exe" -m venv "$B\venv" }
+$py = "$B\venv\Scripts\python.exe"
+& $py -m pip install -q -U pip==26.3 pyinstaller==6.22.3 `
+    streamlink==8.6.3 yt-dlp==2026.10.26 certifi==2026.10.23
+if ($LASTEXITCODE) { throw "pip failed" }
+
+if (-not (Test-Path "$B\ffmpeg.exe")) {
+    Fetch "https://github.com/GyanD/codexffmpeg/releases/download/$FF_VER/ffmpeg-$FF_VER-essentials_build.zip" "$B\ffmpeg.zip" $FF_SHA
+    Expand-Archive "$B\ffmpeg.zip" "$B\ffmpeg-x" -Force
+    Copy-Item "$B\ffmpeg-x\ffmpeg-$FF_VER-essentials_build\bin\ffmpeg.exe" "$B\ffmpeg.exe"
+    Remove-Item -Recurse "$B\ffmpeg-x", "$B\ffmpeg.zip"
+    & "$B\ffmpeg.exe" -version | Out-Null
+}
+
+& "$B\venv\Scripts\pyinstaller.exe" --onefile --noconfirm --name streamtube `
+    --distpath "$B\dist" --workpath "$B\work" --specpath $B `
+    --collect-all streamlink --collect-all streamlink_cli --collect-all yt_dlp `
+    --add-binary "$B\ffmpeg.exe;." app.py
+if ($LASTEXITCODE) { throw "pyinstaller failed" }
+Copy-Item "$B\dist\streamtube.exe" "dist\streamtube-windows-x86_64.exe" -Force
+Get-Item "dist\streamtube-windows-x86_64.exe" | Select-Object Name, Length
