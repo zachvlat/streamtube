@@ -23,6 +23,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 import xml.etree.ElementTree as ET
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -485,6 +486,174 @@ def import_entries(entries):
         for coll, cid, title in entries:
             c.execute("INSERT OR IGNORE INTO channels(id, title) VALUES(?,?)", (cid, title))
             c.execute("INSERT OR IGNORE INTO collections VALUES(?,?)", (coll or SUBS, cid))
+
+
+YTZERO_SID = "ytzero-import"
+YTZERO_MAX_UNPACKED = 512 << 20
+
+
+def import_ytzero(data):
+    """Merge a ytzero portable backup (zip bytes) into the database, keeping newer StreamTube data.
+
+    Returns (channel ids, counts). Everything is one transaction, and importing again adds no duplicates."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise ValueError("not a zip file")
+    names = set(z.namelist())
+    if sum(i.file_size for i in z.infolist()) > YTZERO_MAX_UNPACKED:
+        raise ValueError("backup is too large")
+
+    def load(path):
+        return json.loads(z.read(path)) if path in names else None
+
+    def jl(path):
+        return [json.loads(x) for x in z.read(path).split(b"\n") if x.strip()] if path in names else []
+
+    manifest = load("manifest.json")
+    if not isinstance(manifest, dict) or manifest.get("format") != "ytzero.portable-backup":
+        raise ValueError("not a ytzero backup")
+    if manifest.get("formatVersion") != 1:
+        raise ValueError(f"unsupported ytzero backup version {manifest.get('formatVersion')}")
+    profiles = load("profiles/index.json")
+    if not profiles:
+        raise ValueError("the backup has no profile")
+    prof = f"profiles/{profiles[0]['id']}/"
+
+    # IDs end up in links and markup, so rows with malformed ones are dropped here.
+    def is_vid(x):
+        return bool(VIDEO_ID_RE.fullmatch(x.get("video_id") or ""))
+
+    def is_cid(cid):
+        return bool(CHANNEL_ID_RE.fullmatch(cid or ""))
+
+    def utc_ts(s):
+        return datetime.datetime.fromisoformat(s).replace(tzinfo=datetime.timezone.utc).timestamp() if s else 0.0
+
+    def local_ts(e):  # events are bucketed by local day and hour
+        return datetime.datetime.fromisoformat(e["day"]).replace(hour=int(e["hour"])).timestamp()
+
+    def dur_secs(s):  # "2:35" / "1:02:03"
+        n = 0
+        try:
+            for part in str(s or "").split(":"):
+                n = n * 60 + int(part)
+        except ValueError:
+            return 0.0
+        return float(n)
+
+    def avatar_url(cid):
+        url = (chans.get(cid) or {}).get("thumbnail") or ""
+        return re.sub(r"=s\d+", "=s176", url) if url.startswith("https://") else None
+
+    chans = {c["channel_id"]: c for c in jl("instance/channels.jsonl") if is_cid(c.get("channel_id"))}
+    refs = {v["video_id"]: v for v in jl("library/referenced-videos.jsonl") if is_vid(v)}
+    state = {v["video_id"]: v for v in jl(prof + "video-state.jsonl") if is_vid(v)}
+    subs = [s["channel_id"] for s in jl(prof + "subscriptions.jsonl") if s.get("followed") and is_cid(s.get("channel_id"))]
+    events = [e for e in jl(prof + "analytics/events.jsonl") if is_vid(e)]
+    now = time.time()
+
+    def ctitle(cid):
+        c = chans.get(cid) or {}
+        return c.get("custom_title") or c.get("title") or ""
+
+    def vcid(vid):
+        cid = (refs.get(vid) or {}).get("channel_id")
+        return cid if is_cid(cid) else ""
+
+    def vdur(vid):
+        return (clean_num((state.get(vid) or {}).get("watch_duration"))
+                or dur_secs((refs.get(vid) or {}).get("duration")))
+
+    def vtype(vid):
+        return "live" if (refs.get(vid) or {}).get("live_status") not in (None, "", "none") else "regular"
+
+    watched_at, played_at = {}, {}
+    for h in jl(prof + "history.jsonl"):
+        if is_vid(h):
+            watched_at[h["video_id"]] = max(watched_at.get(h["video_id"], 0.0), utc_ts(h.get("watched_at")))
+    watch_events = [e for e in events if e.get("type") == "watch-time" and clean_num(e.get("seconds")) > 0]
+    for e in watch_events:
+        played_at[e["video_id"]] = max(played_at.get(e["video_id"], 0.0), local_ts(e))
+
+    n = {"subscriptions": len(set(subs)), "history entries": len(watched_at), "playlists": 0}
+    new_progress = {}
+    with db_lock, db() as c:
+        for cid in subs:
+            c.execute("INSERT OR IGNORE INTO channels(id,title) VALUES(?,?)", (cid, ctitle(cid) or cid))
+            c.execute("UPDATE channels SET avatar=? WHERE id=? AND avatar IS NULL", (avatar_url(cid), cid))
+            c.execute("INSERT OR IGNORE INTO collections VALUES(?,?)", (SUBS, cid))
+        for cid in chans.keys() - set(subs):
+            if avatar_url(cid):
+                c.execute("INSERT OR IGNORE INTO channel_avatars VALUES(?,?,?)", (cid, avatar_url(cid), now))
+        for t in jl(prof + "tags.jsonl"):
+            for cid in t.get("channels") or []:
+                if t.get("name") and is_cid(cid):
+                    c.execute("INSERT OR IGNORE INTO collections VALUES(?,?)", (t["name"], cid))
+
+        for vid, r in refs.items():
+            c.execute("INSERT OR IGNORE INTO video_meta VALUES(?,?,?,?,?,?,?)",
+                      (vid, vcid(vid), ctitle(vcid(vid)), r.get("title") or "", vdur(vid), vtype(vid), now))
+
+        for vid, ts in watched_at.items():
+            c.execute("""INSERT INTO history VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE
+                         SET watched_at=excluded.watched_at WHERE excluded.watched_at>watched_at""",
+                      (vid, (refs.get(vid) or {}).get("title") or "", vcid(vid), ctitle(vcid(vid)), ts))
+
+        for vid, st in state.items():
+            if st.get("watch_position") is not None and vdur(vid) > 0:
+                pos, dur = clean_num(st["watch_position"]), vdur(vid)
+                if c.execute("""INSERT INTO progress VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE
+                                SET pos=excluded.pos, dur=excluded.dur, updated=excluded.updated
+                                WHERE excluded.updated>updated""",
+                             (vid, pos, dur, watched_at.get(vid) or played_at.get(vid) or 0)).rowcount:
+                    new_progress[vid] = (pos, dur)
+
+        subscribed = {r["id"] for r in c.execute("SELECT id FROM channels")}
+        for vid, st in state.items():
+            r = refs.get(vid)
+            if st.get("watched") and r and vcid(vid) in subscribed:
+                pub = r.get("published_at") or ""
+                try:
+                    pub = (datetime.datetime.fromisoformat(pub).astimezone(datetime.timezone.utc)
+                           .strftime("%Y-%m-%dT%H:%M:%S+00:00"))
+                except ValueError:
+                    pass
+                c.execute("""INSERT INTO videos(id,channel_id,title,published,views,description,watched)
+                             VALUES(?,?,?,?,0,?,1) ON CONFLICT(id) DO UPDATE SET watched=1""",
+                          (vid, vcid(vid), r.get("title") or vid, pub, r.get("description") or ""))
+
+        # Watch statistics have no key of their own: replace what an earlier import added.
+        c.execute("DELETE FROM playback WHERE sid=?", (YTZERO_SID,))
+        c.execute("DELETE FROM sponsor_skips WHERE sid=?", (YTZERO_SID,))
+        for i, e in enumerate(watch_events):
+            vid = e["video_id"]
+            c.execute("INSERT INTO playback(vid,sid,seq,played,pos,dur,vtype,cid,day,hour,at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                      (vid, YTZERO_SID, i, clean_num(e["seconds"], 3600),
+                       clean_num((state.get(vid) or {}).get("watch_position")), vdur(vid), vtype(vid), vcid(vid),
+                       e["day"], int(e["hour"]), local_ts(e)))
+        for i, e in enumerate(events):
+            cat = re.sub(r"[^a-z_]", "", (e.get("category") or "").lower())[:32]
+            skipped = clean_num(e.get("skipped_seconds"))
+            if e.get("type") == "sponsorblock" and cat and skipped > 0:
+                c.execute("INSERT INTO sponsor_skips(vid,sid,seq,category,skipped,start,end,at) VALUES(?,?,?,?,?,0,0,?)",
+                          (e["video_id"], YTZERO_SID, i, cat, skipped, utc_ts(e.get("created_at"))))
+
+        for p in jl(prof + "followed-playlists.jsonl"):
+            if PLAYLIST_ID_RE.fullmatch(p.get("playlist_id") or ""):
+                cid = p.get("channel_id") if is_cid(p.get("channel_id")) else ""
+                c.execute("INSERT OR IGNORE INTO followed_playlists VALUES(?,?,?,?,?,?)",
+                          (p["playlist_id"], p.get("title") or "", ctitle(cid), cid, p.get("thumbnail") or "",
+                           utc_ts(p.get("followed_at"))))
+                n["playlists"] += 1
+
+        keywords = dig(load(prof + "settings.json"), "plugins", "discovery", "payload", "settings", "user_keywords")
+        if isinstance(keywords, str):
+            row = c.execute("SELECT value FROM app_state WHERE key='foryou_tags'").fetchone()
+            tags = parse_tags((row["value"] + "," if row else "") + keywords)
+            c.execute("INSERT OR REPLACE INTO app_state VALUES('foryou_tags',?)", (", ".join(tags),))
+    progress.update(new_progress)
+    return sorted(set(subs)), n
 
 
 def rss_feed(cid):
@@ -2923,6 +3092,13 @@ def settings_page():
 <label class=wide>Custom theme CSS<textarea name=theme_css placeholder=":root{{--acc:#ff0033}}">{esc(s["theme_css"])}</textarea></label>
 <div class=row><button class="pill pri">Save settings</button></div>
 </form>
+<form class=set method=post action=/import enctype="multipart/form-data" onsubmit="toast('Importing…',30000)">
+<h2>Import from ytzero</h2>
+<label>Backup file (.zip)<input type=file name=file accept=".zip" required style="height:auto;padding:8px 10px">
+<span class=hint>Adds your subscriptions, history, progress, watch statistics, followed playlists and For you tags.
+Existing StreamTube data is kept, and importing again adds no duplicates. Only the first ytzero profile is imported.</span></label>
+<div class=row><button class="pill pri">Import backup</button></div>
+</form>
 <div class=note>Region: {esc(REGION)} · Language: {esc(LANG)}</div>
 </div>"""
 
@@ -3374,6 +3550,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, page(f"<div class=empty><h2>Error</h2><div>{esc(e)}</div></div>"))
 
     def post_import(self, raw):
+        back = "/channels"
         try:
             msg = BytesParser(policy=email_policy).parsebytes(
                 b"Content-Type: " + self.headers.get("Content-Type", "").encode() + b"\r\n\r\n" + raw)
@@ -3382,6 +3559,11 @@ class Handler(BaseHTTPRequestHandler):
                 data = part.get_payload(decode=True)
                 if not data:
                     continue
+                if fn.endswith(".zip"):
+                    back = "/settings"
+                    cids, n = import_ytzero(data)
+                    start_refresh(cids)
+                    return self.redirect(back, "Imported from ytzero: " + ", ".join(f"{v} {k}" for k, v in n.items()))
                 if fn.endswith((".opml", ".xml")):
                     entries = parse_opml(data, SUBS)
                 elif fn.endswith(".csv"):
@@ -3393,7 +3575,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.redirect("/channels", f"Imported {len(entries)} subscriptions; fetching their videos")
             return self.redirect("/channels", "No recognised file in upload")
         except Exception as e:
-            return self.redirect("/channels", f"Import failed: {e}")
+            return self.redirect(back, f"Import failed: {e}")
 
     def media(self, vid, quality, t=0.0):
         if not media_sem.acquire(blocking=False):

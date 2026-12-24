@@ -37,6 +37,8 @@ are under **Settings** in the sidebar (stored in the database).
 
 - **Subscriptions:** import OPML or Google Takeout `subscriptions.csv`; subscribe / unsubscribe from channel and
   watch pages; channel list at `/channels`; Home shows the newest videos from all subscriptions, with search.
+- **Import from ytzero:** under **Settings**, upload a ytzero backup `.zip` to add its subscriptions, history, progress,
+  watch statistics, followed playlists and For you tags to your existing data. Importing again adds no duplicates.
 - **Feeds:** refreshed every 15 minutes in the background and when Home opens (at most every 15 minutes), with a live
   "Fetching feeds… x/y" bar on Home. From each channel's RSS feed; if RSS fails, from its Videos tab via yt-dlp, at
   most once an hour per channel.
