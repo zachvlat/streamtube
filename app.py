@@ -45,7 +45,10 @@ def tool(name):
         venv = os.path.expanduser(f"~/.venvs/streamtube/bin/{name}")
         return [venv] if os.path.exists(venv) else [name]
     if name == "ffmpeg":
-        return [os.path.join(sys._MEIPASS, "ffmpeg")]
+        p = os.path.join(sys._MEIPASS, "ffmpeg")
+        if not os.access(p, os.X_OK):
+            os.chmod(p, 0o755)
+        return [p]
     return [sys.executable, "--run-tool", name]
 
 
