@@ -40,16 +40,23 @@ if FROZEN:
     os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 
+def bundled(name):
+    p = os.path.join(sys._MEIPASS, name + (".exe" if os.name == "nt" else ""))
+    if os.path.exists(p) and not os.access(p, os.X_OK):
+        os.chmod(p, 0o755)
+    return p
+
+
 def tool(name):
     if not FROZEN:
         venv = os.path.expanduser(f"~/.venvs/streamtube/bin/{name}")
         return [venv] if os.path.exists(venv) else [name]
     if name == "ffmpeg":
-        p = os.path.join(sys._MEIPASS, "ffmpeg")
-        if not os.access(p, os.X_OK):
-            os.chmod(p, 0o755)
-        return [p]
+        return [bundled(name)]
     return [sys.executable, "--run-tool", name]
+
+
+JS_ARGS = ["--js-runtimes", "quickjs:" + bundled("qjs")] if FROZEN and os.path.exists(bundled("qjs")) else []
 
 
 DB_PATH = os.environ.get("STREAMTUBE_DB", os.path.join(HERE, "streamtube.db"))
@@ -215,7 +222,8 @@ def yt_call(fn, *args, bg=False, **kwargs):
         if isinstance(out, subprocess.CompletedProcess) and out.returncode:
             blob = (out.stderr or "") + (out.stdout or "")
             if looks_rate_limited(blob):
-                trip(None, "yt-dlp/streamlink reported a rate limit")
+                line = next((x for x in blob.splitlines() if looks_rate_limited(x)), "")
+                trip(None, "yt-dlp/streamlink: " + line.strip()[:300])
         return out
 
 
@@ -371,6 +379,11 @@ def save_yt_state():
 QUALITIES = ("auto", "1080p", "720p", "480p", "360p", "240p")
 SPONSORS = {"off": "Off", "sponsor": "Sponsor segments",
             "sponsor,intro,outro,selfpromo": "Sponsor, intro, outro, self-promo"}
+METHODS = {"auto": "Automatic: direct up to 360p, ffmpeg for HD and live",
+           "direct": "Direct relay only: up to 360p, no live streams",
+           "ffmpeg": "ffmpeg only: up to 1080p, and live streams",
+           "embed": "YouTube embed only: YouTube's own player"}
+METHOD_NAMES = {"direct": "Direct relay", "ffmpeg": "ffmpeg", "embed": "YouTube embed"}
 THEMES = {
     "auto": {},
     "light": {"--bg": "#fff", "--fg": "#0f0f0f", "--mut": "#606060", "--chip": "#0000000d",
@@ -393,11 +406,12 @@ THEMES = {
                   "--chip-h": "#002b3633", "--line": "#002b3633", "--hover": "#002b361a", "--acc": "#dc322f",
                   "--inv": "#073642", "--inv-fg": "#fdf6e3", "--sb": "#eee8d5", "--sbb": "#93a1a1",
                   "--pop": "#eee8d5", "--link": "#268bd2"},
+    "custom": {},  # the user's own CSS on top of auto
 }
 SETTINGS_DEFAULTS = {
-    "quality": "auto", "autoplay": True, "resume": True, "sponsor": "sponsor",
+    "method": "auto", "quality": "auto", "autoplay": True, "resume": True, "sponsor": "sponsor",
     "live_minutes": 30, "refresh_startup": False,
-    "theme": "auto", "theme_css": "",
+    "theme": "auto", "custom_css": "",
 }
 CFG = dict(SETTINGS_DEFAULTS)
 
@@ -407,9 +421,14 @@ def settings():
 
 
 def theme_css():
-    pal = THEMES.get(settings()["theme"]) or {}
-    css = f":root{{{';'.join(f'{k}:{v}' for k, v in pal.items())}}}" if pal else ""
-    return css + re.sub(r"</style", "", settings()["theme_css"], flags=re.I)
+    if settings()["theme"] == "custom":
+        return re.sub(r"</style", "", settings()["custom_css"], flags=re.I)
+    return palette_css(settings()["theme"])
+
+
+def palette_css(theme):
+    pal = THEMES.get(theme) or {}
+    return f":root{{{';'.join(f'{k}:{v}' for k, v in pal.items())}}}" if pal else ""
 
 
 def theme_meta():
@@ -429,9 +448,14 @@ def load_settings():
         saved = json.loads(row["value"])
     except (ValueError, TypeError):
         return
+    if saved.get("theme_css") and "custom_css" not in saved:  # older versions put the CSS on top of any theme
+        saved["custom_css"] = "\n".join(filter(None, [palette_css(saved.get("theme")), saved["theme_css"]]))
+        saved["theme"] = "custom"
     CFG.update({k: saved[k] for k in CFG if k in saved})
     if CFG["quality"] not in QUALITIES:
         CFG["quality"] = "auto"
+    if CFG["method"] not in METHODS:
+        CFG["method"] = "auto"
 
 
 def save_settings(new):
@@ -1051,18 +1075,38 @@ def streamlink_resolve(vid):
     return j.get("streams", {})
 
 
+def ytdlp_video(vid, pick):
+    """Return pick(yt-dlp's data for a video).
+
+    Solving YouTube's JavaScript challenges with the bundled QuickJS takes about 20 s, so that is only
+    done when yt-dlp finds nothing usable without it."""
+    out = {}
+    for js in ([], JS_ARGS) if JS_ARGS else ([],):
+        r = yt_call(subprocess.run, [*tool("yt-dlp"), *js, "-J", "--no-playlist", watch_url(vid)],
+                    capture_output=True, text=True, timeout=90)
+        try:
+            j = json.loads(r.stdout)
+        except ValueError:
+            j = None
+        if isinstance(j, dict):
+            out = pick(j)
+            if out:
+                break
+        else:
+            tail = ((r.stderr or "").strip().splitlines() or ["yt-dlp failed"])[-1]
+            if js or not JS_ARGS or "format" not in tail.lower():
+                raise RuntimeError(tail)
+    return out
+
+
 def ytdlp_resolve(vid):
-    r = yt_call(subprocess.run, [*tool("yt-dlp"), "-J", "--no-playlist", watch_url(vid)],
-                capture_output=True, text=True, timeout=90)
-    try:
-        j = json.loads(r.stdout)
-    except ValueError:
-        j = None
-    if not isinstance(j, dict):
-        tail = ((r.stderr or "").strip().splitlines() or ["yt-dlp failed"])[-1]
-        if looks_rate_limited(r.stderr or ""):
-            trip(None, "yt-dlp: " + tail[:200])
-        raise RuntimeError(tail)
+    streams = ytdlp_video(vid, pick_muxed)
+    if not streams:
+        raise RuntimeError("yt-dlp found no stream with both audio and video")
+    return streams
+
+
+def pick_muxed(j):
     live = j.get("live_status") == "is_live"
     muxed = [f for f in j.get("formats") or [] if f.get("vcodec") not in (None, "none")
              and f.get("acodec") not in (None, "none") and f.get("url")
@@ -1072,7 +1116,7 @@ def ytdlp_resolve(vid):
         streams[f"{f.get('height') or 0}p"] = {"type": "hls" if live else "http", "url": f["url"], "via": "yt-dlp",
                                                "headers": f.get("http_headers") or {}}
     if not streams:
-        raise RuntimeError("yt-dlp found no stream with both audio and video")
+        return {}
     keys = list(streams)
     streams["worst"], streams["best"] = streams[keys[0]], streams[keys[-1]]
     return streams
@@ -1130,7 +1174,7 @@ def pick_hd(formats):
     for f in formats:
         h = f.get("height") or 0
         if ((f.get("vcodec") or "").startswith("avc1") and f.get("acodec") == "none" and f.get("protocol") == "https"
-                and f.get("url") and 360 < h <= HD_MAX):
+                and f.get("url") and 0 < h <= HD_MAX):
             key = f"{h}p" + (f"{int(f['fps'])}" if (f.get("fps") or 0) > 30 else "")
             out[key] = {"type": "mux", "url": f["url"], "audio": audio["url"], "headers": f.get("http_headers") or {}}
     return out
@@ -1161,10 +1205,7 @@ def hd_streams(vid):
         if hit and time.time() - hit[0] < RESOLVE_TTL:
             return hit[1]
         try:
-            r = yt_call(subprocess.run, [*tool("yt-dlp"), "-J", "--no-playlist", watch_url(vid)],
-                        capture_output=True, text=True, timeout=90)
-            j = json.loads(r.stdout or "null")
-            out = pick_hd(j.get("formats") or []) if isinstance(j, dict) else {}
+            out = ytdlp_video(vid, lambda j: pick_hd(j.get("formats") or []))
         except Exception:
             return {}
         cache_put(hd_cache, vid, (time.time(), out), 300)
@@ -1282,6 +1323,7 @@ a.sub:hover{color:var(--fg)}
  text-align:left;white-space:nowrap}
 .menu>div>*:hover{background:var(--hover)}
 .watch{display:flex;gap:24px;padding-top:24px;max-width:1754px;margin:0 auto}
+html.watch{display:block}
 .primary{flex:1;min-width:0}
 .secondary{width:402px;flex:none}
 @media(max-width:1000px){.watch{flex-direction:column}.secondary{width:auto}}
@@ -1289,6 +1331,7 @@ a.sub:hover{color:var(--fg)}
  position:relative;display:grid;place-items:center}
 .player.vert{aspect-ratio:9/16;width:min(400px,100%);max-height:none;margin:0 auto}
 .player video{width:100%;height:100%;display:block}
+.player iframe{width:100%;height:100%;border:0;display:block}
 .player .err{color:#fff;padding:24px;text-align:center}
 h1.vt{font-size:20px;font-weight:700;line-height:28px;margin:12px 0 0}
 .owner{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}
@@ -1313,7 +1356,6 @@ select option{background:var(--pop);color:var(--fg)}
 .nexthead input{accent-color:var(--acc)}
 .tabsw{display:flex;gap:8px;overflow-x:auto;scrollbar-width:none;min-width:0}
 .tabsw .chip{border:0;cursor:pointer;font-size:14px}
-.secondary>.tabsw{margin-bottom:12px}
 .compact{display:flex;gap:8px;margin-bottom:8px;border-radius:8px}
 .compact .thumb{width:168px;flex:none;border-radius:8px}
 .compact .t{font-size:14px;line-height:20px}
@@ -1432,6 +1474,7 @@ dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:24px}
 .chathead{padding:8px 8px 8px 16px;background:var(--chip);display:flex;align-items:center;gap:8px}
 .chathead b{font-size:16px}.chathead .sub{flex:1}
 .chatlog{height:min(520px,60vh);overflow-y:auto;padding:6px 0;font-size:13px;line-height:18px;overflow-wrap:anywhere}
+.chatyt{width:100%;height:min(560px,65vh);border:0;display:block}
 .cm{padding:3px 16px}
 .cm .an{color:var(--mut);font-weight:500;margin-right:6px}
 .cm.mod .an{color:#5e84f1}.cm.owner .an{color:#e0a800}.cm.member .an{color:#2ba640}
@@ -1524,10 +1567,37 @@ document.addEventListener('click',e=>document.querySelectorAll('details.menu[ope
 const T=document.getElementById('toast');
 if(T.textContent.trim())toast(T.textContent,6000);
 if(location.search.includes('msg=')){const u=new URL(location);u.searchParams.delete('msg');history.replaceState(null,'',u)}
-const V=document.getElementById('vid'),AP=document.getElementById('ap');
+const YE=document.getElementById('yt'),V=document.getElementById('vid')||(YE?ytPlayer(YE):null),AP=document.getElementById('ap');
 const PB=V?{sid:crypto.randomUUID?crypto.randomUUID():Date.now()+Math.random().toString(36).slice(2),
  seq:0,pend:0,wlast:-1,save:()=>{}}:null;
 if(AP){AP.checked=AP_DEFAULT;AP.onchange=()=>fetch('/autoplay',{method:'POST',body:new URLSearchParams({on:AP.checked?'1':'0'})})}
+// Gives YouTube's embedded player the parts of the <video> interface used below, so progress, history,
+// autoplay next and SponsorBlock work the same way.
+function ytPlayer(el){
+  const s=new EventTarget(),fire=e=>s.dispatchEvent(new Event(e));let p=null,st=-1,to=0,until=0;
+  const time=()=>{const t=p?p.getCurrentTime()||0:0;
+    if(Date.now()<until&&Math.abs(t-to)>2)return to;until=0;return t};
+  Object.defineProperties(s,{
+    currentTime:{get:time,set:t=>{if(p){to=t;until=Date.now()+5000;p.seekTo(t,true)}}},
+    duration:{get:()=>el.dataset.type==='live'?Infinity:p&&p.getDuration()||NaN},
+    paused:{get:()=>st!==1},ended:{get:()=>st===0}});
+  s.dataset=el.dataset;s.play=()=>Promise.resolve();
+  window.onYouTubeIframeAPIReady=()=>{const y=new YT.Player(el,{events:{
+    onReady:()=>{p=y;st=y.getPlayerState();
+      const d=y.getVideoData&&y.getVideoData()||{},D=el.dataset;  // the server knew nothing: ask the player
+      if(!D.title&&d.title){D.title=document.title=document.querySelector('h1.vt').textContent=d.title;
+        if(!D.ctitle&&d.author)D.ctitle=document.querySelector('.who b').textContent=d.author}},
+    onStateChange:e=>{st=e.data;if(st===2)fire('pause');if(st===0)fire('ended')}}})};
+  const j=document.createElement('script');j.src='https://www.youtube.com/iframe_api';document.head.append(j);
+  setInterval(()=>{if(st===1)fire('timeupdate')},500);
+  return s}
+// YouTube's own chat, loaded by the browser, for when the server is rate-limited
+function ytChat(box){
+  const f=document.createElement('iframe'),bg=getComputedStyle(document.body).backgroundColor.match(/\\d+/g)||[255];
+  f.className='chatyt';f.title='YouTube live chat';f.referrerPolicy='strict-origin-when-cross-origin';
+  f.src='https://www.youtube.com/live_chat?v='+encodeURIComponent(box.dataset.id)+'&embed_domain='+
+    encodeURIComponent(location.hostname)+(bg[0]<128?'&dark_theme=1':'');
+  box.replaceChildren(f)}
 function pane(i){document.querySelectorAll('.secondary .pane').forEach((p,j)=>p.hidden=i!==j);
   document.querySelectorAll('.tabsw .chip').forEach((c,j)=>c.classList.toggle('on',i===j))}
 async function histRemove(b,id){
@@ -1563,7 +1633,8 @@ const DUR=()=>MUX()||!isFinite(V.duration)?(+V.dataset.dur||V.duration):V.durati
 function load(q,t,playing){
   const o=document.querySelector('#q option[value="'+CSS.escape(q)+'"]'),m=!!(o&&o.dataset.mux);
   if(PB)PB.wlast=-1;
-  V.dataset.mux=m?'1':'0';V.dataset.q=q;OFF=m?Math.floor(t):0;
+  V.dataset.mux=m?'1':'0';V.dataset.q=q;
+  OFF=m?Math.floor(t):0;
   V.src='/media/'+encodeURIComponent(V.dataset.id)+'?q='+encodeURIComponent(q)+(m&&OFF?'&t='+OFF:'');
   if(m&&OFF)landing(q,OFF);
   V.load();
@@ -1624,7 +1695,7 @@ if(V){
     },5000);
     label();
   }
-  playerBar();
+  if(!YE)playerBar();
 }
 function playerBar(){
   const P=V.closest('.player'),$=id=>document.getElementById(id),SK=$('seek'),CT=$('ctime'),CV=$('cvol'),CC=$('ccsel');
@@ -1656,10 +1727,16 @@ function playerBar(){
     e.preventDefault();wake()});
   sync();
 }
-if(!V&&document.getElementById('busy')){const tick=setInterval(async()=>{
+let TICK=0;
+function followFeeds(){if(!TICK)TICK=setInterval(async()=>{
   const d=new DOMParser().parseFromString(await (await fetch(location.href)).text(),'text/html');
   document.querySelector('main').innerHTML=d.querySelector('main').innerHTML;
-  if(!document.getElementById('busy'))clearInterval(tick)},3000)}
+  if(!document.getElementById('busy')){clearInterval(TICK);TICK=0}},3000)}
+if(!V&&document.getElementById('busy'))followFeeds();
+async function refreshFeeds(){
+  const r=await fetch('/refresh',{method:'POST'}).catch(()=>null);
+  toast(r&&r.ok?await r.text():'Something went wrong');
+  if(r&&r.ok&&location.pathname==='/'&&!new URLSearchParams(location.search).get('search'))followFeeds()}
 const CUR=document.querySelector('.plitems .cur');if(CUR)CUR.parentNode.scrollTop=CUR.offsetTop-CUR.parentNode.offsetTop-8;
 const CH=document.getElementById('chat');
 if(CH)(async function(){
@@ -1677,6 +1754,7 @@ if(CH)(async function(){
     let wait=5000;
     try{
       const j=await (await fetch('/chat',{method:'POST',body:new URLSearchParams({id:CH.dataset.id,c:cont})})).json();
+      if(j.blocked)return ytChat(CH);
       if(j.error){st.textContent=j.error;cont='';wait=15000;if(j.fatal)return}
       else{
         const atEnd=log.scrollHeight-log.scrollTop-log.clientHeight<40;
@@ -1847,7 +1925,7 @@ def page(body, flash="", active="", title="StreamTube", search="", kind=""):
  <button aria-label=Search>{icon('search')}</button></form>
 <div class=r><button id=install class=ib hidden title="Install app">{icon('install')}</button>
  <button class=ib onclick="imp.showModal()" title="Import subscriptions">{icon('upload')}</button>
- <form method=post action=/refresh onsubmit="toast('Refreshing feeds…',30000)"><button class=ib title="Refresh feeds">{icon('refresh')}</button></form></div>
+ <button class=ib onclick="refreshFeeds()" title="Refresh feeds">{icon('refresh')}</button></div>
 </header>
 <nav class=side>{side}</nav><div class=scrim onclick="toggleNav()"></div>
 <main>{cool}{busy}{body}</main>
@@ -3082,8 +3160,12 @@ def settings_page():
     themes = "".join(f'<option value="{k}"{" selected" if k == s["theme"] else ""}>{k.title()}</option>' for k in THEMES)
     sponsor_opts = "".join(f'<option value="{k}"{" selected" if k == s["sponsor"] else ""}>{v}</option>' for k, v in SPONSORS.items())
     quality_opts = "".join(f'<option value="{k}"{" selected" if k == s["quality"] else ""}>{k}</option>' for k in QUALITIES)
+    method_opts = "".join(f'<option value="{k}"{" selected" if k == s["method"] else ""}>{esc(v)}</option>' for k, v in METHODS.items())
     return f"""<div class=rows><h1>Settings</h1>
 <form class=set method=post action=/settings>
+<label>Playback method<select name=method>{method_opts}</select>
+<span class=hint>With the embed, your browser connects to YouTube directly, ads may
+appear, and YouTube picks the quality.</span></label>
 <label>Default video quality<select name=quality>{quality_opts}</select></label>
 <label class=check><input type=checkbox name=autoplay value=1{" checked" if s["autoplay"] else ""}>Autoplay next video</label>
 <label class=check><input type=checkbox name=resume value=1{" checked" if s["resume"] else ""}>Resume where I left off</label>
@@ -3092,7 +3174,8 @@ def settings_page():
 <label>Live status check interval (minutes)<input type=number name=live_minutes value="{s['live_minutes']}" min=0 max=1440>
 <span class=hint>0 disables the per-channel live scan (fewer YouTube requests).</span></label>
 <label>Theme<select name=theme>{themes}</select></label>
-<label class=wide>Custom theme CSS<textarea name=theme_css placeholder=":root{{--acc:#ff0033}}">{esc(s["theme_css"])}</textarea></label>
+<label class=wide>Custom theme CSS<textarea name=custom_css placeholder=":root{{--acc:#ff0033}}" oninput="this.form.theme.value='custom'">{esc(s["custom_css"])}</textarea>
+<span class=hint>Used when the theme is Custom, and kept when you pick another one.</span></label>
 <div class=row><button class="pill pri">Save settings</button></div>
 </form>
 <form class=set method=post action=/import enctype="multipart/form-data" onsubmit="toast('Importing…',30000)">
@@ -3106,29 +3189,68 @@ Existing StreamTube data is kept, and importing again adds no duplicates. Only t
 </div>"""
 
 
+def stored_info(vid):
+    """What is already known about a video, for when YouTube can't be asked. Empty if nothing is."""
+    with db() as c:
+        m = c.execute("SELECT * FROM video_meta WHERE id=?", (vid,)).fetchone()
+        v = c.execute("SELECT * FROM videos WHERE id=?", (vid,)).fetchone()
+        h = c.execute("SELECT * FROM history WHERE id=?", (vid,)).fetchone()
+        m, v, h, sm = dict(m or {}), dict(v or {}), dict(h or {}), search_meta.get(vid) or {}
+        cid = sm.get("channel_id") or m.get("cid") or v.get("channel_id") or h.get("channel_id") or ""
+        ch = dict(c.execute("SELECT title, avatar FROM channels WHERE id=?", (cid,)).fetchone() or {})
+    title = sm.get("title") or m.get("title") or v.get("title") or h.get("title")
+    if not title:
+        return {}
+    dur = sm.get("duration") or m.get("dur") or progress.get(vid, (0, 0))[1]
+    return {**sm, "id": vid, "title": title, "channel_id": cid, "duration": dur,
+            "ctitle": sm.get("ctitle") or m.get("ctitle") or ch.get("title") or h.get("ctitle") or "",
+            "cavatar": sm.get("cavatar") or ch.get("avatar"), "views": sm.get("views") or v.get("views") or 0,
+            "published": sm.get("published") or v.get("published") or "",
+            "description": sm.get("description") or v.get("description") or "",
+            "live": sm.get("live") or (m.get("vtype") == "live" and not dur),
+            "short": sm.get("short") or m.get("vtype") == "short"}
+
+
+def stored_related(vid, cid, n=20):
+    """Unwatched videos from the subscriptions, the same channel first."""
+    with db() as c:
+        rows = [dict(r) for r in c.execute("""SELECT v.*, c.title ctitle, c.avatar cavatar FROM videos v
+            JOIN channels c ON c.id=v.channel_id WHERE v.id!=? AND v.watched=0
+            ORDER BY v.channel_id=? DESC, v.published DESC LIMIT ?""", (vid, cid or "", n))]
+    return [r if r["views"] else {**r, "meta_text": ago(r["published"])} for r in rows]
+
+
 def watch_page(q):
     vid = q.get("id", "")
     list_id = q.get("list", "")
+    method = settings()["method"]
     if not VIDEO_ID_RE.fullmatch(vid):
         return "<div class=empty><h2>Unknown video</h2></div>", "Video", ""
     try:
         info, related = yt_watch_data(vid)
     except Exception as e:
-        info = search_meta.get(vid) or {}
-        related = []
-        if not info:
+        info, related = stored_info(vid), []
+        if not info and method != "embed":
             return f"<div class=empty><h2>Couldn't load this video</h2><div>{esc(e)}</div></div>", "Video", ""
-    info = info or {}
+    info = info or stored_info(vid)
+    related = related or stored_related(vid, info.get("channel_id"))
 
     streams, err, hd = {}, "", {}
-    with ThreadPoolExecutor(max_workers=1) as ex:
-        no_hd = info.get("live") or 0 < height_key(settings()["quality"]) <= 360
-        hd_f = None if no_hd else ex.submit(hd_streams, vid)
-        try:
-            streams = resolve(vid)
-        except Exception as e:
-            err = str(e)
-        hd = hd_f.result() if hd_f else {}
+    if method == "direct" and info.get("live"):
+        err = "The direct relay can't play live streams."
+    elif method == "ffmpeg" and not info.get("live"):
+        hd = hd_streams(vid)
+        if not hd:
+            err = "yt-dlp found no separate video and audio for ffmpeg to join."
+    elif method != "embed":
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            no_hd = method == "direct" or info.get("live") or 0 < height_key(settings()["quality"]) <= 360
+            hd_f = None if no_hd else ex.submit(hd_streams, vid)
+            try:
+                streams = resolve(vid)
+            except Exception as e:
+                err = str(e)
+            hd = {k: s for k, s in hd_f.result().items() if height_key(k) > 360} if hd_f else {}
     if hd:
         streams, err = {**streams, **hd}, ""
     real = real_qualities(streams) if streams else []
@@ -3141,18 +3263,27 @@ def watch_page(q):
     pos, dur = progress.get(vid, (0, 0))
     start = int(pos) if pos and dur and not finished(pos, dur) and settings()["resume"] else 0
 
+    track = f"""data-id="{vid}" data-dur="{info.get('duration') or 0}"
+ data-cid="{esc(info.get('channel_id') or '')}" data-ctitle="{esc(info.get('ctitle') or '')}"
+ data-title="{esc(info.get('title') or '')}"
+ data-type="{'live' if info.get('live') else 'short' if info.get('short') else 'regular'}\""""
     if err:
-        player = f'<div class=player><div class=err>{esc(err)}</div></div>'
+        hint = ("" if method == "auto" else f'<p>Playback method: {METHOD_NAMES[method]} only. '
+                '<a href="/settings"><b>Change it in Settings</b></a></p>')
+        player = f'<div class=player><div class=err>{esc(err)}{hint}</div></div>'
+    elif method == "embed":
+        # YouTube refuses to play an embed that sends no referrer, and the app's default policy sends none.
+        player = f"""<div class=player{' vert' if info.get('short') else ''}>
+<iframe id=yt src="https://www.youtube.com/embed/{vid}?enablejsapi=1&autoplay=1&playsinline=1&rel=0&start={start}" {track}
+ data-mux=0 data-off=0 data-start=0 title="YouTube player" allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+ allowfullscreen referrerpolicy=strict-origin-when-cross-origin></iframe></div>"""
     else:
         mux = chosen in hd
         src = f"/media/{vid}?q={urllib.parse.quote(chosen)}" + (f"&t={start}" if mux and start else "")
         player = f"""<div class=player{' vert' if info.get('short') else ''}>
-<video id=vid src="{src}" data-id="{vid}" data-q="{esc(chosen)}" data-dur="{info.get('duration') or 0}"
+<video id=vid src="{src}" {track} data-q="{esc(chosen)}"
  data-mux="{'1' if mux else '0'}" data-off="{start if mux else 0}"
  data-auto="{'1' if default_q == 'auto' else '0'}" data-start="{0 if mux else start}"
- data-cid="{esc(info.get('channel_id') or '')}" data-ctitle="{esc(info.get('ctitle') or '')}"
- data-title="{esc(info.get('title') or '')}"
- data-type="{'live' if info.get('live') else 'short' if info.get('short') else 'regular'}"
  playsinline preload=metadata></video>
 <div class=ctl><input class=seek id=seek type=range min=0 max=1000 value=0 step=1>
 <div class=crow>
@@ -3168,22 +3299,26 @@ def watch_page(q):
     owner = channel_href(info) if info.get("channel_id") else "#"
     with db() as c:
         subscribed = c.execute("SELECT 1 FROM channels WHERE id=?", (info.get("channel_id") or "",)).fetchone() is not None
-    desc_html = linkify(info.get("description", ""))
+    who = info.get("ctitle") or ""
+    face = (f'<a href="{owner}" style="display:contents">{avatar(info.get("channel_id"), who, 40, info.get("cavatar"))}</a>'
+            if who else "")
+    stats = " • ".join(x for x in (fmt_views(info["views"]) if info.get("views") else "", ago(info.get("published"))) if x)
+    desc = (f"""<div class=desc onclick="this.classList.toggle('open')">
+<b>{esc(fmt_date(info.get('published')))}</b>
+<div class=dtext>{linkify(info.get('description'))}</div>
+<div class=more>Show more</div></div>""" if info.get("description") or info.get("published") else "")
     body = f"""<div class=watch><div class=primary>
 {player}
 <h1 class="vt">{esc(info.get('title', ''))}</h1>
 <div class=owner>
-<a href="{owner}" style="display:contents">{avatar(info.get('channel_id'), info.get('ctitle'), 40, info.get('cavatar'))}</a>
-<div class=who><b>{esc(info.get('ctitle', ''))}</b>
-<div class=sub>{fmt_views(info.get('views', 0))} • {ago(info.get('published', ''))}</div></div>
+{face}
+<div class=who><b>{esc(who)}</b>
+<div class=sub>{stats}</div></div>
 <div class=actions>
 {sub_button(info.get('channel_id'), info.get('ctitle'), info.get('cavatar'), subscribed)}
 <a class=pill href="https://www.youtube.com/watch?v={vid}" target=_blank rel=noopener>{icon('ext')} YouTube</a>
 </div></div>
-<div class=desc onclick="this.classList.toggle('open')">
-<b>{esc(fmt_date(info.get('published', '')))}</b>
-<div class=dtext>{desc_html}</div>
-<div class=more>Show more</div></div>
+{desc}
 </div>"""
 
     pl_html = ""
@@ -3209,16 +3344,19 @@ def watch_page(q):
 </div><div class=plitems>{rows}</div></div>"""
 
     rel = "".join(compact(v) for v in related[:20]) or "<div class=note>No recommendations.</div>"
+    autoplay = "<label><input type=checkbox id=ap> Autoplay</label>"
     tabs = chat_pane = ""
+    head = f"<div class=nexthead><span>Up next</span>{autoplay}</div>"
     if info.get("live"):
-        tabs = ('<div class=tabsw><a class="chip on" href="#" onclick="pane(0);return false">Up next</a>'
-                '<a class=chip href="#" onclick="pane(1);return false">Chat</a></div>')
+        head = ""
+        tabs = ('<div class=nexthead><div class=tabsw><a class="chip on" href="#" onclick="pane(0);return false">Up next</a>'
+                '<a class=chip href="#" onclick="pane(1);return false">Chat</a></div>' + autoplay + '</div>')
         chat_pane = (f'<div class=pane hidden><div class=chat id=chat data-id="{vid}"><div class=chathead><b>Live chat</b>'
                      f'<span class=sub id=chatstat></span></div><div class=chatlog id=chatlog></div></div></div>')
     secondary = f"""<div class=secondary>
 {tabs}
 <div class=pane>{pl_html}
-<div class=nexthead><span>{"" if tabs else "Up next"}</span><label><input type=checkbox id=ap> Autoplay</label></div>
+{head}
 {rel}</div>
 {chat_pane}
 </div>"""
@@ -3277,7 +3415,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD" and body and code != 204:
             try:
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:
                 pass
 
     def redirect(self, where, msg=""):
@@ -3425,8 +3563,11 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode("utf-8", "replace")).items()}
         try:
             if path == "/refresh":
-                start_refresh()
-                return self.redirect("/", "Refreshing feeds…")
+                if yt_blocked():
+                    msg = f"YouTube is rate-limiting this IP. Try again in {yt_cooldown()}."
+                else:
+                    msg = "Refreshing feeds in the background…" if start_refresh() else "Feeds are already refreshing…"
+                return self.reply(200, msg, "text/plain; charset=utf-8")
             if path in ("/subscribe", "/unsubscribe"):
                 cid = q.get("id", "")
                 if not CHANNEL_ID_RE.fullmatch(cid):
@@ -3520,7 +3661,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ChatUnavailable as e:
                     payload = {"error": str(e), "fatal": True}
                 except Exception as e:
-                    payload = {"error": str(e), "fatal": False}
+                    payload = {"error": str(e), "fatal": False, "blocked": yt_blocked()}
                 return self.reply(200, json.dumps(payload), "application/json")
             if path == "/autoplay":
                 save_settings({"autoplay": q.get("on") == "1"})
@@ -3531,16 +3672,19 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     live_minutes = CFG["live_minutes"]
                 new = {
+                    "method": q.get("method", CFG["method"]),
                     "quality": q.get("quality", CFG["quality"]),
                     "autoplay": "autoplay" in q, "resume": "resume" in q,
                     "sponsor": q.get("sponsor", CFG["sponsor"]),
                     "live_minutes": live_minutes,
                     "refresh_startup": "refresh_startup" in q,
                     "theme": q.get("theme", CFG["theme"]),
-                    "theme_css": q.get("theme_css", CFG["theme_css"]),
+                    "custom_css": q.get("custom_css", ""),  # an emptied box is not sent on by parse_qs
                 }
                 if new["quality"] not in QUALITIES:
                     new["quality"] = "auto"
+                if new["method"] not in METHODS:
+                    new["method"] = "auto"
                 if new["theme"] not in THEMES:
                     new["theme"] = "auto"
                 if new["sponsor"] not in SPONSORS:
@@ -3589,7 +3733,9 @@ class Handler(BaseHTTPRequestHandler):
             media_sem.release()
 
     def _media(self, vid, quality, t=0.0):
-        if height_key(quality) > 360:
+        method = settings()["method"]
+        live = (search_meta.get(vid) or {}).get("live")  # live has no separate HD tracks and no direct file
+        if not live and method != "direct" and (height_key(quality) > 360 or method == "ffmpeg"):
             s = hd_streams(vid).get(quality)
             if s:
                 return self.mux(s, t)
@@ -3609,7 +3755,7 @@ class Handler(BaseHTTPRequestHandler):
         if not s or not s.get("url"):
             return self.reply(404, b"No playable stream", "text/plain")
         url, stype = s["url"], s.get("type", "http")
-        if stype != "http" or ".m3u8" in url:
+        if not live and (stype != "http" or ".m3u8" in url):
             try:
                 alt = ytdlp_resolve(vid)
                 alt_real = real_qualities(alt)
@@ -3620,7 +3766,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         if stype != "http" or ".m3u8" in url:
-            return self.remux(vid, chosen if chosen in streams else "best", s)
+            if method == "direct":
+                return self.reply(404, b"No stream for the direct relay", "text/plain")
+            return self.remux(s)
+        if method == "ffmpeg":
+            return self.reply(404, b"No stream for ffmpeg", "text/plain")
 
         if self.command == "HEAD":
             self.send_response(200)
@@ -3656,24 +3806,22 @@ class Handler(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
         finally:
             r.close()
 
-    def remux(self, vid, quality, s):
-        if s.get("via") == "yt-dlp":
-            sl, source = None, ["-user_agent", (s.get("headers") or {}).get("User-Agent", UA), "-i", s["url"]]
-        else:
-            sl = subprocess.Popen([*tool("streamlink"), "--stdout", watch_url(vid), quality],
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            source = ["-i", "pipe:0"]
-        ff = subprocess.Popen([*tool("ffmpeg"), "-loglevel", "error", *source, "-c", "copy", "-bsf:a", "aac_adtstoasc",
+    def remux(self, s):
+        # play the address we already have: looking the video up again risks YouTube's bot check
+        agent = (s.get("headers") or {}).get("User-Agent", UA)
+        sl = subprocess.Popen([*tool("streamlink"), "--http-header", f"User-Agent={agent}", "--stdout",
+                               "hls://" + s["url"], "best"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # ffmpeg reads probesize bytes before it writes anything; its default 5 MB is over a minute of live video
+        ff = subprocess.Popen([*tool("ffmpeg"), "-loglevel", "error", "-probesize", "250000", "-i", "pipe:0",
+                               "-c", "copy", "-bsf:a", "aac_adtstoasc",
                                "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov", "pipe:1"],
-                              stdin=sl.stdout if sl else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL)
-        if sl:
-            sl.stdout.close()
+                              stdin=sl.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        sl.stdout.close()
         self.pipe_mp4(ff, sl)
 
     def mux(self, s, t):
@@ -3723,7 +3871,7 @@ class Handler(BaseHTTPRequestHandler):
                     while chunk := r.read(256 * 1024):
                         self.wfile.write(chunk)
                         pos += len(chunk)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
         except Exception as e:
             if not sent_head:
@@ -3754,7 +3902,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             while chunk := ff.stdout.read1(64 * 1024):
                 self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
         finally:
             for p in (ff, *others):

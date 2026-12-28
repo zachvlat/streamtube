@@ -6,6 +6,8 @@ $PY_VER = "3.14.11"
 $PY_SHA = "8a4fa1ea5416120d30b6488ac4757cd0ccca3f132e3b7da22d696ccad30090ae"
 $FF_VER = "7.0.2"
 $FF_SHA = "d5308d30872b2739cf53169df61faba8639d39a19b20b91e611c177ef676f64c"
+$QJS_VER = "0.19.0"
+$QJS_SHA = "b1315b129faab4fd7fa466946289f33446917476e86cbb5ad523124318e6628c"
 $B = if ($env:BUILD_DIR) { $env:BUILD_DIR } else { "build-win" }
 New-Item -ItemType Directory -Force $B, dist | Out-Null
 $B = (Resolve-Path $B).Path
@@ -23,7 +25,7 @@ if (-not (Test-Path "$B\python\tools\python.exe")) {
 if (-not (Test-Path "$B\venv\Scripts\python.exe")) { & "$B\python\tools\python.exe" -m venv "$B\venv" }
 $py = "$B\venv\Scripts\python.exe"
 & $py -m pip install -q -U pip==26.3 pyinstaller==6.22.3 `
-    streamlink==8.6.3 yt-dlp==2026.10.26 certifi==2026.10.23
+    streamlink==8.6.3 yt-dlp==2026.12.12 yt-dlp-ejs==0.9.0 certifi==2026.10.23
 if ($LASTEXITCODE) { throw "pip failed" }
 
 if (-not (Test-Path "$B\ffmpeg.exe")) {
@@ -34,10 +36,16 @@ if (-not (Test-Path "$B\ffmpeg.exe")) {
     & "$B\ffmpeg.exe" -version | Out-Null
 }
 
+# JavaScript runtime for yt-dlp (YouTube's challenges)
+if (-not (Test-Path "$B\qjs.exe")) {
+    Fetch "https://github.com/quickjs-ng/quickjs/releases/download/v$QJS_VER/qjs-windows-x86_64.exe" "$B\qjs.tmp" $QJS_SHA
+    Move-Item "$B\qjs.tmp" "$B\qjs.exe"
+}
+
 & "$B\venv\Scripts\pyinstaller.exe" --onefile --noconfirm --name streamtube `
     --distpath "$B\dist" --workpath "$B\work" --specpath $B `
-    --collect-all streamlink --collect-all streamlink_cli --collect-all yt_dlp `
-    --add-binary "$B\ffmpeg.exe;." app.py
+    --collect-all streamlink --collect-all streamlink_cli --collect-all yt_dlp --collect-all yt_dlp_ejs `
+    --add-binary "$B\ffmpeg.exe;." --add-binary "$B\qjs.exe;." app.py
 if ($LASTEXITCODE) { throw "pyinstaller failed" }
 Copy-Item "$B\dist\streamtube.exe" "dist\streamtube-windows-x86_64.exe" -Force
 Get-Item "dist\streamtube-windows-x86_64.exe" | Select-Object Name, Length
