@@ -1,11 +1,9 @@
-import base64
-import calendar
+import contextlib
 import datetime
 import csv
 import math
 import functools
 import glob
-import hmac
 import secrets
 import tempfile
 import html
@@ -34,7 +32,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 FROZEN = getattr(sys, "frozen", False)
 
 HERE = os.getcwd() if FROZEN else os.path.dirname(os.path.abspath(__file__))
-LOADED_MTIME = 0 if FROZEN else os.stat(os.path.abspath(__file__)).st_mtime
 if FROZEN:
     import certifi
     os.environ.setdefault("SSL_CERT_FILE", certifi.where())
@@ -58,10 +55,23 @@ def tool(name):
 
 JS_ARGS = ["--js-runtimes", "quickjs:" + bundled("qjs")] if FROZEN and os.path.exists(bundled("qjs")) else []
 
+VERSION = "1.0.0"
+
+
+@functools.lru_cache(maxsize=1)
+def bundled_versions():
+    out = []
+    for name, mod in (("yt-dlp", "yt_dlp.version"), ("streamlink", "streamlink")):
+        try:
+            v = getattr(__import__(mod, fromlist=["__version__"]), "__version__")
+        except Exception:
+            v = "not bundled"
+        out.append(f"{name} {esc(v)}")
+    return " · ".join(out)
+
 
 DB_PATH = os.environ.get("STREAMTUBE_DB", os.path.join(HERE, "streamtube.db"))
 PORT = int(os.environ.get("STREAMTUBE_PORT", "8765"))
-AUTH = os.environ.get("STREAMTUBE_AUTH", "")
 MEDIA_SLOTS = max(1, int(os.environ.get("STREAMTUBE_MEDIA_SLOTS", "2")))
 FEED_URL = "https://www.youtube.com/feeds/videos.xml?channel_id={}"
 NS = {
@@ -157,8 +167,8 @@ YT_PARALLEL = max(1, min(8, int(os.environ.get("STREAMTUBE_YT_PARALLEL", "4"))))
 yt_sem = threading.BoundedSemaphore(YT_PARALLEL)
 yt_bg_sem = threading.BoundedSemaphore(2)
 yt_gate = threading.Lock()
-yt_next = {"bg": 0.0, "fg": 0.0}
 yt_state = {"until": 0.0, "strikes": 0, "last_trip": 0.0, "reason": ""}
+yt_state_at = 0.0
 
 RATE_LIMIT_HINTS = ("429", "not a bot", "unusual traffic", "too many requests", "rate limit exceeded", "rate-limited")
 
@@ -168,11 +178,33 @@ def looks_rate_limited(text):
     return any(h in t for h in RATE_LIMIT_HINTS)
 
 
+def sync_yt_state():
+    global yt_state_at
+    now = time.time()
+    if now - yt_state_at >= 2.0:
+        load_yt_state()
+        yt_state_at = now
+
+
+def next_yt_slot(slot):
+    gap = random.uniform(0.3, 0.8) if slot == "bg" else random.uniform(0.25, 0.6)
+    key = "yt_next_" + slot
+    with db_lock, db() as c:
+        row = c.execute("SELECT value FROM app_state WHERE key=?", (key,)).fetchone()
+        now, nxt = time.time(), float(row["value"]) if row else 0.0
+        wait = max(0.0, nxt - now)
+        c.execute("INSERT OR REPLACE INTO app_state VALUES(?,?)", (key, str(max(now, nxt) + gap)))
+    if wait > 0:
+        time.sleep(wait)
+
+
 def yt_blocked():
+    sync_yt_state()
     return time.time() < yt_state["until"]
 
 
 def yt_cooldown():
+    sync_yt_state()
     left = max(0, int(yt_state["until"] - time.time()))
     if left >= 3600:
         return f"{left // 3600}h {left % 3600 // 60}m"
@@ -202,17 +234,10 @@ def trip(retry_after=None, reason=""):
 
 
 def yt_call(fn, *args, bg=False, **kwargs):
-    slot = "bg" if bg else "fg"
     with (yt_bg_sem if bg else yt_sem):
         if yt_blocked():
             raise YtBlocked(f"YouTube is rate-limiting this IP; retrying in about {yt_cooldown()}")
-        with yt_gate:
-            now = time.time()
-            wait = yt_next[slot] - now
-            gap = random.uniform(0.3, 0.8) if bg else random.uniform(0.25, 0.6)
-            yt_next[slot] = max(now, yt_next[slot]) + gap
-        if wait > 0:
-            time.sleep(wait)
+        next_yt_slot("bg" if bg else "fg")
         try:
             out = fn(*args, **kwargs)
         except urllib.error.HTTPError as e:
@@ -227,10 +252,15 @@ def yt_call(fn, *args, bg=False, **kwargs):
         return out
 
 
+@contextlib.contextmanager
 def db():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -257,7 +287,6 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS followed_playlists(
             id TEXT PRIMARY KEY, title TEXT, ctitle TEXT, channel_id TEXT, thumb TEXT, added REAL)""")
         c.execute("CREATE TABLE IF NOT EXISTS progress(id TEXT PRIMARY KEY, pos REAL, dur REAL, updated REAL)")
-        progress.update({r["id"]: (r["pos"], r["dur"]) for r in c.execute("SELECT * FROM progress")})
         c.execute("""CREATE TABLE IF NOT EXISTS history(
             id TEXT PRIMARY KEY, title TEXT, channel_id TEXT, ctitle TEXT, watched_at REAL)""")
         c.execute("CREATE INDEX IF NOT EXISTS history_watched ON history(watched_at DESC)")
@@ -276,11 +305,24 @@ def init_db():
             category TEXT, skipped REAL, start REAL, end REAL, at REAL)""")
         c.execute("CREATE INDEX IF NOT EXISTS sponsor_skips_at ON sponsor_skips(at DESC)")
         c.execute("CREATE INDEX IF NOT EXISTS sponsor_skips_dedup ON sponsor_skips(sid, seq)")
+        now = time.time()
+        c.execute("UPDATE history SET watched_at=? WHERE watched_at>?", (now, now + 60))
 
 
 VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+
+
+def valid_vid(x):
+    return bool(VIDEO_ID_RE.fullmatch(x or ""))
+
+
+def get_progress(vid):
+    with db() as c:
+        r = c.execute("SELECT pos, dur FROM progress WHERE id=?", (vid,)).fetchone()
+    return (r["pos"], r["dur"]) if r else None
+
+
 VIDEO_TYPES = ("regular", "short", "live")
-progress = {}
 
 
 def cache_put(d, key, value, limit):
@@ -335,6 +377,11 @@ def record_playback(c, vid, sid, seq, played, pos, dur, vtype, cid, ctitle, titl
     ctitle = ctitle or (meta["ctitle"] if meta else "") or sm.get("ctitle") or ""
     title = title or (meta["title"] if meta else "") or sm.get("title") or ""
     dur = dur or (meta["dur"] if meta else 0) or sm.get("duration") or 0
+    if dur > 0:
+        played = min(played, dur + 5)
+        pos = min(pos, dur + 5)
+    if played <= 0:
+        return
     vtype = (vtype if vtype in VIDEO_TYPES else
              "live" if sm.get("live") else
              "short" if sm.get("short") else
@@ -342,9 +389,11 @@ def record_playback(c, vid, sid, seq, played, pos, dur, vtype, cid, ctitle, titl
     if not CHANNEL_ID_RE.fullmatch(cid or ""):
         cid = ""
     save_video_meta(c, vid, cid, ctitle, title, dur, vtype)
-    c.execute("INSERT INTO playback(vid,sid,seq,played,pos,dur,vtype,cid,day,hour,at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    c.execute("""INSERT INTO playback(vid,sid,seq,played,pos,dur,vtype,cid,day,hour,at)
+                 SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS
+                 (SELECT 1 FROM playback WHERE sid=? AND seq=?)""",
               (vid, sid, seq, played, pos, dur, vtype, cid,
-               time.strftime("%Y-%m-%d", local), local.tm_hour, now))
+               time.strftime("%Y-%m-%d", local), local.tm_hour, now, sid, seq))
 
 
 def record_skip(c, vid, sid, seq, category, skipped, start, end):
@@ -354,13 +403,20 @@ def record_skip(c, vid, sid, seq, category, skipped, start, end):
     skipped = clean_num(skipped, 3600)
     if skipped <= 0:
         skipped = max(0.0, clean_num(end, 3600) - clean_num(start, 3600))
+    meta = c.execute("SELECT dur FROM video_meta WHERE id=?", (vid,)).fetchone()
+    dur = (meta["dur"] if meta else 0) or (search_meta.get(vid) or {}).get("duration") or 0
+    if dur > 0:
+        skipped = min(skipped, dur + 5)
     if skipped <= 0:
         return
-    c.execute("INSERT INTO sponsor_skips(vid,sid,seq,category,skipped,start,end,at) VALUES(?,?,?,?,?,?,?,?)",
-              (vid, sid, seq, category, skipped, clean_num(start, 3600), clean_num(end, 3600), time.time()))
+    c.execute("""INSERT INTO sponsor_skips(vid,sid,seq,category,skipped,start,end,at)
+                 SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS
+                 (SELECT 1 FROM sponsor_skips WHERE sid=? AND seq=?)""",
+              (vid, sid, seq, category, skipped, clean_num(start, 3600), clean_num(end, 3600), time.time(), sid, seq))
 
 
 def load_yt_state():
+    global yt_state_at
     with db() as c:
         row = c.execute("SELECT value FROM app_state WHERE key='yt'").fetchone()
     if row:
@@ -368,12 +424,15 @@ def load_yt_state():
             yt_state.update(json.loads(row["value"]))
         except (ValueError, TypeError):
             pass
+    yt_state_at = time.time()
 
 
 def save_yt_state():
+    global yt_state_at
     payload = {k: yt_state[k] for k in ("until", "strikes", "last_trip", "reason")}
     with db_lock, db() as c:
         c.execute("INSERT OR REPLACE INTO app_state VALUES('yt',?)", (json.dumps(payload),))
+    yt_state_at = time.time()
 
 
 QUALITIES = ("auto", "1080p", "720p", "480p", "360p", "240p")
@@ -414,9 +473,15 @@ SETTINGS_DEFAULTS = {
     "theme": "auto", "custom_css": "",
 }
 CFG = dict(SETTINGS_DEFAULTS)
+CFG_AT = 0.0
 
 
 def settings():
+    global CFG_AT
+    now = time.time()
+    if now - CFG_AT >= 1.0:
+        load_settings()
+        CFG_AT = now
     return CFG
 
 
@@ -459,9 +524,19 @@ def load_settings():
 
 
 def save_settings(new):
-    CFG.update(new)
+    global CFG_AT
     with db_lock, db() as c:
-        c.execute("INSERT OR REPLACE INTO app_state VALUES('settings',?)", (json.dumps(CFG),))
+        row = c.execute("SELECT value FROM app_state WHERE key='settings'").fetchone()
+        saved = {}
+        if row:
+            try:
+                saved = json.loads(row["value"])
+            except (ValueError, TypeError):
+                pass
+        saved.update(new)
+        c.execute("INSERT OR REPLACE INTO app_state VALUES('settings',?)", (json.dumps(saved),))
+    CFG.update(new)
+    CFG_AT = time.time()
 
 
 def apply_region():
@@ -516,7 +591,8 @@ def import_entries(entries):
 
 
 YTZERO_SID = "ytzero-import"
-YTZERO_MAX_UNPACKED = 512 << 20
+YTZERO_MAX_UNPACKED = 64 << 20
+YTZERO_MAX_LINES = 200000
 
 
 def import_ytzero(data):
@@ -530,12 +606,28 @@ def import_ytzero(data):
     names = set(z.namelist())
     if sum(i.file_size for i in z.infolist()) > YTZERO_MAX_UNPACKED:
         raise ValueError("backup is too large")
+    unpacked = 0
+
+    def read_limited(path):
+        nonlocal unpacked
+        allowed = YTZERO_MAX_UNPACKED - unpacked
+        with z.open(path) as f:
+            raw = f.read(allowed + 1)
+        if len(raw) > allowed:
+            raise ValueError("backup is too large")
+        unpacked += len(raw)
+        return raw
 
     def load(path):
-        return json.loads(z.read(path)) if path in names else None
+        return json.loads(read_limited(path)) if path in names else None
 
     def jl(path):
-        return [json.loads(x) for x in z.read(path).split(b"\n") if x.strip()] if path in names else []
+        if path not in names:
+            return []
+        lines = [x for x in read_limited(path).split(b"\n") if x.strip()]
+        if len(lines) > YTZERO_MAX_LINES:
+            raise ValueError("backup has too many entries")
+        return [json.loads(x) for x in lines]
 
     manifest = load("manifest.json")
     if not isinstance(manifest, dict) or manifest.get("format") != "ytzero.portable-backup":
@@ -555,7 +647,12 @@ def import_ytzero(data):
         return bool(CHANNEL_ID_RE.fullmatch(cid or ""))
 
     def utc_ts(s):
-        return datetime.datetime.fromisoformat(s).replace(tzinfo=datetime.timezone.utc).timestamp() if s else 0.0
+        if not s:
+            return 0.0
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc).timestamp()
 
     def local_ts(e):  # events are bucketed by local day and hour
         return datetime.datetime.fromisoformat(e["day"]).replace(hour=int(e["hour"])).timestamp()
@@ -604,7 +701,6 @@ def import_ytzero(data):
         played_at[e["video_id"]] = max(played_at.get(e["video_id"], 0.0), local_ts(e))
 
     n = {"subscriptions": len(set(subs)), "history entries": len(watched_at), "playlists": 0}
-    new_progress = {}
     with db_lock, db() as c:
         for cid in subs:
             c.execute("INSERT OR IGNORE INTO channels(id,title) VALUES(?,?)", (cid, ctitle(cid) or cid))
@@ -625,16 +721,15 @@ def import_ytzero(data):
         for vid, ts in watched_at.items():
             c.execute("""INSERT INTO history VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE
                          SET watched_at=excluded.watched_at WHERE excluded.watched_at>watched_at""",
-                      (vid, (refs.get(vid) or {}).get("title") or "", vcid(vid), ctitle(vcid(vid)), ts))
+                      (vid, (refs.get(vid) or {}).get("title") or "", vcid(vid), ctitle(vcid(vid)), min(now, ts)))
 
         for vid, st in state.items():
             if st.get("watch_position") is not None and vdur(vid) > 0:
                 pos, dur = clean_num(st["watch_position"]), vdur(vid)
-                if c.execute("""INSERT INTO progress VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE
-                                SET pos=excluded.pos, dur=excluded.dur, updated=excluded.updated
-                                WHERE excluded.updated>updated""",
-                             (vid, pos, dur, watched_at.get(vid) or played_at.get(vid) or 0)).rowcount:
-                    new_progress[vid] = (pos, dur)
+                c.execute("""INSERT INTO progress VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE
+                             SET pos=excluded.pos, dur=excluded.dur, updated=excluded.updated
+                             WHERE excluded.updated>updated""",
+                          (vid, pos, dur, max(now, watched_at.get(vid) or 0, played_at.get(vid) or 0)))
 
         subscribed = {r["id"] for r in c.execute("SELECT id FROM channels")}
         for vid, st in state.items():
@@ -642,8 +737,7 @@ def import_ytzero(data):
             if st.get("watched") and r and vcid(vid) in subscribed:
                 pub = r.get("published_at") or ""
                 try:
-                    pub = (datetime.datetime.fromisoformat(pub).astimezone(datetime.timezone.utc)
-                           .strftime("%Y-%m-%dT%H:%M:%S+00:00"))
+                    pub = datetime.datetime.fromtimestamp(utc_ts(pub), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
                 except ValueError:
                     pass
                 c.execute("""INSERT INTO videos(id,channel_id,title,published,views,description,watched)
@@ -669,17 +763,16 @@ def import_ytzero(data):
         for p in jl(prof + "followed-playlists.jsonl"):
             if PLAYLIST_ID_RE.fullmatch(p.get("playlist_id") or ""):
                 cid = p.get("channel_id") if is_cid(p.get("channel_id")) else ""
-                c.execute("INSERT OR IGNORE INTO followed_playlists VALUES(?,?,?,?,?,?)",
-                          (p["playlist_id"], p.get("title") or "", ctitle(cid), cid, p.get("thumbnail") or "",
-                           utc_ts(p.get("followed_at"))))
-                n["playlists"] += 1
+                if c.execute("INSERT OR IGNORE INTO followed_playlists VALUES(?,?,?,?,?,?)",
+                             (p["playlist_id"], p.get("title") or "", ctitle(cid), cid, p.get("thumbnail") or "",
+                              utc_ts(p.get("followed_at")))).rowcount:
+                    n["playlists"] += 1
 
         keywords = dig(load(prof + "settings.json"), "plugins", "discovery", "payload", "settings", "user_keywords")
         if isinstance(keywords, str):
             row = c.execute("SELECT value FROM app_state WHERE key='foryou_tags'").fetchone()
             tags = parse_tags((row["value"] + "," if row else "") + keywords)
             c.execute("INSERT OR REPLACE INTO app_state VALUES('foryou_tags',?)", (", ".join(tags),))
-    progress.update(new_progress)
     return sorted(set(subs)), n
 
 
@@ -948,10 +1041,6 @@ def icon_png(size, style="any"):
     if key not in _icon_cache:
         _icon_cache[key] = _icon_png(size, style)
     return _icon_cache[key]
-
-
-PWA_PATHS = {"/manifest.webmanifest", "/sw.js", "/offline", "/apple-touch-icon.png",
-             "/icon-192.png", "/icon-512.png", "/icon-192-maskable.png", "/icon-512-maskable.png"}
 
 
 def pwa_asset(path):
@@ -1727,11 +1816,12 @@ function playerBar(){
     e.preventDefault();wake()});
   sync();
 }
-let TICK=0;
+let TICK=0,LAST='';
 function followFeeds(){if(!TICK)TICK=setInterval(async()=>{
   const d=new DOMParser().parseFromString(await (await fetch(location.href)).text(),'text/html');
-  document.querySelector('main').innerHTML=d.querySelector('main').innerHTML;
-  if(!document.getElementById('busy')){clearInterval(TICK);TICK=0}},3000)}
+  const h=d.querySelector('main').innerHTML;
+  if(h!==LAST){LAST=h;document.querySelector('main').innerHTML=h}
+  if(!d.getElementById('busy')){clearInterval(TICK);TICK=0}},3000)}
 if(!V&&document.getElementById('busy'))followFeeds();
 async function refreshFeeds(){
   const r=await fetch('/refresh',{method:'POST'}).catch(()=>null);
@@ -1828,9 +1918,10 @@ def avatar(cid, title, size=36, img=None):
 
 def ago(iso):
     try:
-        iso = iso or ""
-        t = calendar.timegm(time.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S") if "T" in iso
-                            else time.strptime(iso[:10], "%Y-%m-%d"))
+        dt = datetime.datetime.fromisoformat((iso or "").replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        t = dt.astimezone(datetime.timezone.utc).timestamp()
     except ValueError:
         return ""
     s = max(0, time.time() - t)
@@ -1858,11 +1949,7 @@ def fmt_date(iso):
 
 def fmt_views(n):
     n = n or 0
-    for d, s in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
-        if n >= d:
-            x = n / d
-            return (f"{x:.1f}".rstrip("0").rstrip(".") if x < 10 else str(int(x))) + s + " views"
-    return f"{n} view{'' if n == 1 else 's'}"
+    return f"{fmt_count(n)} view{'' if n == 1 else 's'}"
 
 
 def meta(v):
@@ -1947,7 +2034,7 @@ def kebab(v):
 
 
 def thumb(v, badge_html=""):
-    p = progress.get(v["id"])
+    p = get_progress(v["id"])
     width = min(100, p[0] / p[1] * 100) if p and p[1] else 0
     if p and finished(*p):
         mark = f"<i class=donefx></i><i class=seen style='width:{width:.0f}%'></i>"
@@ -2019,9 +2106,9 @@ def yt_search(query, n=30, live=False):
             watched = {row["id"] for row in c.execute("SELECT id FROM videos WHERE watched=1")}
         out = []
         for e in entries:
-            if not e.get("id"):
+            if not valid_vid(e.get("id")):
                 continue
-            cid = e.get("channel_id") or ""
+            cid = e.get("channel_id") if CHANNEL_ID_RE.fullmatch(e.get("channel_id") or "") else ""
             v = {"id": e["id"], "title": e.get("title") or e["id"], "channel_id": cid,
                  "ctitle": e.get("channel") or e.get("uploader") or "", "cavatar": avatars.get(cid),
                  "subscribed": cid in avatars, "views": e.get("view_count") or 0, "published": "",
@@ -2086,7 +2173,7 @@ def yt_channel(ref, tab="videos", n=60):
             if hit:
                 return hit[1]
             raise
-        cid = j.get("channel_id") or ""
+        cid = j.get("channel_id") if CHANNEL_ID_RE.fullmatch(j.get("channel_id") or "") else ""
         thumbs = {t.get("id"): t.get("url") for t in j.get("thumbnails") or []}
         avatar_url = thumbs.get("avatar_uncropped")
         with db() as c:
@@ -2097,14 +2184,17 @@ def yt_channel(ref, tab="videos", n=60):
                 "avatar": (sub and sub["avatar"]) or (re.sub(r"=s\d+.*$", "", avatar_url) + "=s176" if avatar_url else None),
                 "banner": thumbs.get("banner_uncropped"), "subscribed": sub is not None, "videos": [], "playlists": []}
         for e in j.get("entries") or []:
-            if not e.get("id"):
-                continue
+            eid = e.get("id") or ""
             if e.get("ie_key") == "YoutubeTab" or "playlist?list=" in (e.get("url") or ""):
+                if not PLAYLIST_ID_RE.fullmatch(eid):
+                    continue
                 pthumbs = [t.get("url") for t in e.get("thumbnails") or [] if t.get("url")]
-                info["playlists"].append({"id": e["id"], "title": e.get("title") or e["id"],
+                info["playlists"].append({"id": eid, "title": e.get("title") or eid,
                                           "thumb": pthumbs[-1] if pthumbs else ""})
                 continue
-            v = {"id": e["id"], "title": e.get("title") or e["id"], "channel_id": cid, "ctitle": info["title"],
+            if not valid_vid(eid):
+                continue
+            v = {"id": eid, "title": e.get("title") or eid, "channel_id": cid, "ctitle": info["title"],
                  "cavatar": info["avatar"], "subscribed": info["subscribed"], "views": e.get("view_count") or 0,
                  "published": "", "description": e.get("description") or "", "duration": e.get("duration"),
                  "live": e.get("live_status") == "is_live", "query": None,
@@ -2193,9 +2283,9 @@ def yt_playlist(pid, n=500):
                 "views": int(j.get("view_count") or 0), "modified": j.get("modified_date") or "",
                 "description": j.get("description") or "", "videos": []}
         for e in j.get("entries") or []:
-            if not e.get("id") or e.get("title") in ("[Private video]", "[Deleted video]"):
+            if not valid_vid(e.get("id")) or e.get("title") in ("[Private video]", "[Deleted video]"):
                 continue
-            ecid = e.get("channel_id") or ""
+            ecid = e.get("channel_id") if CHANNEL_ID_RE.fullmatch(e.get("channel_id") or "") else ""
             v = {"id": e["id"], "title": e.get("title") or e["id"], "channel_id": ecid,
                  "ctitle": e.get("channel") or e.get("uploader") or "", "cavatar": avatars.get(ecid),
                  "subscribed": ecid in avatars, "views": e.get("view_count") or 0, "published": "", "description": "",
@@ -2232,9 +2322,9 @@ def yt_search_playlists(query, n=30):
             avatars = {row["id"]: row["avatar"] for row in c.execute("SELECT id, avatar FROM channels")}
         out = []
         for e in entries:
-            if not e.get("id"):
+            if not PLAYLIST_ID_RE.fullmatch(e.get("id") or ""):
                 continue
-            cid = e.get("channel_id") or ""
+            cid = e.get("channel_id") if CHANNEL_ID_RE.fullmatch(e.get("channel_id") or "") else ""
             thumbs = [t.get("url") for t in e.get("thumbnails") or [] if t.get("url")]
             out.append({"id": e["id"], "title": e.get("title") or e["id"], "channel_id": cid,
                         "ctitle": e.get("channel") or e.get("uploader") or "", "cavatar": avatars.get(cid),
@@ -2527,13 +2617,16 @@ def yt_watch_data(vid):
         items = [x for s in sections for x in (dig(s, "itemSectionRenderer", "contents") or [s])]
         for x in items:
             lk = x.get("lockupViewModel")
-            if not lk or lk.get("contentType") != "LOCKUP_CONTENT_TYPE_VIDEO" or not lk.get("contentId"):
+            if (not lk or lk.get("contentType") != "LOCKUP_CONTENT_TYPE_VIDEO"
+                    or not valid_vid(lk.get("contentId"))):
                 continue
             md = dig(lk, "metadata", "lockupMetadataViewModel") or {}
             rows = [[dig(p, "text", "content") or "" for p in row.get("metadataParts", [])]
                     for row in dig(md, "metadata", "contentMetadataViewModel", "metadataRows") or []]
             av = dig(md, "image", "decoratedAvatarViewModel") or {}
             cid = find_key(av, "browseId") or ""
+            if not CHANNEL_ID_RE.fullmatch(cid):
+                cid = ""
             badge_vm = find_key(lk.get("contentImage"), "thumbnailBadgeViewModel") or {}
             badge_text = badge_vm.get("text", "")
             is_live = "LIVE" in badge_vm.get("badgeStyle", "")
@@ -2632,7 +2725,7 @@ def chat_poll(vid, cont):
     body = {"context": {"client": {**INNERTUBE_CLIENT, "hl": LANG or "en", "gl": REGION or "US"}}, "continuation": cont}
     req = urllib.request.Request("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?prettyPrint=false",
                                  json.dumps(body).encode(), {**yt_headers(), "Content-Type": "application/json"})
-    with yt_call(lambda: urllib.request.urlopen(req, timeout=20)) as r:
+    with yt_call(lambda: urllib.request.urlopen(req, timeout=20), bg=True) as r:
         j = json.loads(r.read())
     live = dig(j, "continuationContents", "liveChatContinuation") or {}
     nxt, wait = "", 5000
@@ -2917,9 +3010,8 @@ def _insights_donut(types, total):
             + f'<text x=21 y=22 text-anchor=middle dominant-baseline=central>{ifmt_short_dur(total)}</text></svg>')
 
 
-def _insights_heatmap(hour_day, hour_total, total):
+def _insights_heatmap(hour_day, peak):
     mx = max(max(r) for r in hour_day) or 0
-    peak = max(range(24), key=lambda h: hour_total[h]) if total > 0 else -1
     out = ['<div class=hmw><div class=hmg><div></div>']
     for h in range(24):
         lbl = f"{h:02d}" if h % 2 == 0 or h == peak else ""
@@ -2994,7 +3086,7 @@ def insights_page(q):
                  f'({ifmt_dur(D["hour_total"][peak])} total)' if peak >= 0 else '')
     rhythm = ('<div class=ipanel><h2>Viewing rhythm</h2>'
               '<div class=sub>Playback intensity by day of the week and hour of the day</div>'
-              + _insights_heatmap(D["hour_day"], D["hour_total"], total)
+              + _insights_heatmap(D["hour_day"], peak)
               + (f'<div class=ihint>{peak_note}</div>' if peak_note else '')
               + '<div class=ihgrid>' + "".join(
                   _i_card(name, ifmt_dur(sec), span) for name, span, sec in D["periods"]) + '</div></div>')
@@ -3185,7 +3277,7 @@ appear, and YouTube picks the quality.</span></label>
 Existing StreamTube data is kept, and importing again adds no duplicates. Only the first ytzero profile is imported.</span></label>
 <div class=row><button class="pill pri">Import backup</button></div>
 </form>
-<div class=note>Region: {esc(REGION)} · Language: {esc(LANG)}</div>
+<div class=note>StreamTube {VERSION} · {bundled_versions()} · Region: {esc(REGION)} · Language: {esc(LANG)}</div>
 </div>"""
 
 
@@ -3201,7 +3293,7 @@ def stored_info(vid):
     title = sm.get("title") or m.get("title") or v.get("title") or h.get("title")
     if not title:
         return {}
-    dur = sm.get("duration") or m.get("dur") or progress.get(vid, (0, 0))[1]
+    dur = sm.get("duration") or m.get("dur") or (get_progress(vid) or (0, 0))[1]
     return {**sm, "id": vid, "title": title, "channel_id": cid, "duration": dur,
             "ctitle": sm.get("ctitle") or m.get("ctitle") or ch.get("title") or h.get("ctitle") or "",
             "cavatar": sm.get("cavatar") or ch.get("avatar"), "views": sm.get("views") or v.get("views") or 0,
@@ -3260,7 +3352,7 @@ def watch_page(q):
         f'<option value="{esc(x)}"{" data-mux=1" if x in hd else ""}'
         f'{" selected" if x == chosen and default_q != "auto" else ""}>{esc(x)}</option>' for x in real)
 
-    pos, dur = progress.get(vid, (0, 0))
+    pos, dur = get_progress(vid) or (0, 0)
     start = int(pos) if pos and dur and not finished(pos, dur) and settings()["resume"] else 0
 
     track = f"""data-id="{vid}" data-dur="{info.get('duration') or 0}"
@@ -3392,7 +3484,7 @@ def avatar_bytes(cid):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "StreamTube/1.0"
+    server_version = "StreamTube/" + VERSION
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
@@ -3426,28 +3518,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def authed(self):
-        if not AUTH:
-            return True
-        h = self.headers.get("Authorization", "")
-        if h.startswith("Basic "):
-            try:
-                if hmac.compare_digest(base64.b64decode(h[6:]).decode("utf-8"), AUTH):
-                    return True
-            except Exception:
-                pass
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="StreamTube", charset="UTF-8"')
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-        return False
-
     def check_csrf(self):
         origin = self.headers.get("Origin")
-        if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host", ""):
-            self.reply(403, b"cross-origin POST refused", "text/plain")
-            return False
-        if self.headers.get("Sec-Fetch-Site") == "cross-site":
+        site = self.headers.get("Sec-Fetch-Site")
+        good_origin = bool(origin) and urllib.parse.urlparse(origin).netloc == self.headers.get("Host", "")
+        if (origin and not good_origin) or site == "cross-site" or (not good_origin and site not in ("same-origin", "same-site")):
             self.reply(403, b"cross-origin POST refused", "text/plain")
             return False
         return True
@@ -3457,9 +3532,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/hdsrc/"):
+            if self.client_address[0] not in ("127.0.0.1", "::1"):
+                return self.reply(403, b"local only", "text/plain")
             return self.hd_source(self.path[len("/hdsrc/"):])
-        if not self.authed():
-            return
         u = urllib.parse.urlparse(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         path = u.path
@@ -3489,7 +3564,12 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 t = 0.0
             if path == "/seek":
-                return self.seek_info(vid, q.get("q", ""), t)
+                if not media_sem.acquire(blocking=False):
+                    return self.reply(503, b"Too many streams at once; close another video tab", "text/plain")
+                try:
+                    return self.seek_info(vid, q.get("q", ""), t)
+                finally:
+                    media_sem.release()
             return self.media(vid, q.get("q", "auto"), t)
 
         try:
@@ -3550,7 +3630,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, doc, "text/html; charset=utf-8", cache="no-cache")
 
     def do_POST(self):
-        if not self.authed() or not self.check_csrf():
+        if not self.check_csrf():
             return
         u = urllib.parse.urlparse(self.path)
         path = u.path
@@ -3594,7 +3674,6 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("DELETE FROM playback WHERE vid=?", (vid,))
                     c.execute("DELETE FROM sponsor_skips WHERE vid=?", (vid,))
                     c.execute("UPDATE videos SET watched=0 WHERE id=?", (vid,))
-                progress.pop(vid, None)
                 return self.redirect("/history", "Removed")
             if path in ("/playlist/follow", "/playlist/unfollow"):
                 pid = q.get("id", "")
@@ -3622,7 +3701,7 @@ class Handler(BaseHTTPRequestHandler):
                 if VIDEO_ID_RE.fullmatch(vid):
                     pos, dur = clean_num(q.get("pos", 0)), clean_num(q.get("dur", 0))
                     if dur > 0:
-                        progress[vid] = (pos, dur)
+                        pos = min(pos, dur)
                     sid, seq = q.get("sid", "")[:64], clean_num(q.get("seq"), 1e9)
                     played = clean_num(q.get("played"), 3600)
                     cid, ctitle, title = q.get("cid", "")[:128], q.get("ctitle", "")[:200], q.get("title", "")[:300]
@@ -3632,7 +3711,7 @@ class Handler(BaseHTTPRequestHandler):
                             c.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?,?)", (vid, pos, dur, time.time()))
                         if played > 0 and sid:
                             record_playback(c, vid, sid, seq, played, pos, dur, vtype, cid, ctitle, title)
-                        if finished(pos, dur):
+                        if pos > 0 or played > 0:
                             meta_v = search_meta.get(vid) or {}
                             hm = c.execute("SELECT cid,ctitle,title FROM video_meta WHERE id=?", (vid,)).fetchone()
                             c.execute("INSERT OR REPLACE INTO history VALUES(?,?,?,?,?)",
@@ -3640,6 +3719,7 @@ class Handler(BaseHTTPRequestHandler):
                                        cid or (hm["cid"] if hm else "") or meta_v.get("channel_id", ""),
                                        ctitle or (hm["ctitle"] if hm else "") or meta_v.get("ctitle", ""),
                                        time.time()))
+                        if finished(pos, dur):
                             c.execute("UPDATE videos SET watched=1 WHERE id=?", (vid,))
                 return self.reply(204)
             if path == "/sponsorblock":
@@ -3826,16 +3906,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def mux(self, s, t):
         tokens = [secrets.token_urlsafe(24) for _ in range(2)]
-        for tok, url in zip(tokens, (s["url"], s["audio"])):
-            hd_src[tok] = (url, s.get("headers") or {"User-Agent": UA})
-        urls = [f"http://{LOCAL}:{PORT}/hdsrc/{tok}" for tok in tokens]
-        src, audio, shift = ["-i", urls[0], "-i", urls[1]], ["-c:a", "copy"], []
-        if t:
-            k = landing_cache.get((s["url"], round(t, 3))) or seek_landing(urls[0], t)
-            src = ["-ss", f"{t:.3f}", "-i", urls[0], "-ss", f"{k:.3f}", "-i", urls[1]]
-            audio = ["-c:a", "aac", "-b:a", "160k"]
-            shift = ["-copyts", "-output_ts_offset", f"-{k:.3f}"]
         try:
+            for tok, url in zip(tokens, (s["url"], s["audio"])):
+                hd_src[tok] = (url, s.get("headers") or {"User-Agent": UA})
+            urls = [f"http://{LOCAL}:{PORT}/hdsrc/{tok}" for tok in tokens]
+            src, audio, shift = ["-i", urls[0], "-i", urls[1]], ["-c:a", "copy"], []
+            if t:
+                k = landing_cache.get((s["url"], round(t, 3))) or seek_landing(urls[0], t)
+                src = ["-ss", f"{t:.3f}", "-i", urls[0], "-ss", f"{k:.3f}", "-i", urls[1]]
+                audio = ["-c:a", "aac", "-b:a", "160k"]
+                shift = ["-copyts", "-output_ts_offset", f"-{k:.3f}"]
             ff = subprocess.Popen([*tool("ffmpeg"), "-loglevel", "error", *shift[:1], *src, *shift[1:],
                                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", *audio,
                                    "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1"],
@@ -3853,22 +3933,34 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
         pos, end, total, sent_head = int(m.group(1)) if m else 0, None, None, False
         try:
+            skip = 0
             while total is None or pos <= end:
                 hi = pos + HD_CHUNK - 1 if end is None else min(pos + HD_CHUNK - 1, end)
                 with urllib.request.urlopen(urllib.request.Request(url, headers={**headers, "Range": f"bytes={pos}-{hi}"}),
                                             timeout=30) as r:
                     if total is None:
-                        total = int((r.headers.get("Content-Range") or "/0").rsplit("/", 1)[1])
+                        cr = r.headers.get("Content-Range")
+                        total = int(cr.rsplit("/", 1)[1]) if cr else int(r.headers.get("Content-Length") or 0)
+                        skip = 0 if cr else (pos if m else 0)  # upstream ignored Range: its body starts at 0
                         end = min(int(m.group(2)), total - 1) if m and m.group(2) else total - 1
                         self.send_response(206 if m else 200)
                         self.send_header("Content-Type", r.headers.get("Content-Type", "application/octet-stream"))
-                        self.send_header("Content-Length", str(end - pos + 1))
+                        self.send_header("Content-Length", str(max(0, end - pos + 1)))
                         self.send_header("Accept-Ranges", "bytes")
                         if m:
                             self.send_header("Content-Range", f"bytes {pos}-{end}/{total}")
                         self.end_headers()
                         sent_head = True
                     while chunk := r.read(256 * 1024):
+                        if skip:
+                            take = min(skip, len(chunk))
+                            chunk, skip = chunk[take:], skip - take
+                        if not chunk:
+                            continue
+                        if total is not None:
+                            chunk = chunk[:max(0, total - pos)]
+                            if not chunk:
+                                break
                         self.wfile.write(chunk)
                         pos += len(chunk)
         except ConnectionError:
@@ -3911,21 +4003,15 @@ class Handler(BaseHTTPRequestHandler):
                     p.wait()
 
 
-def is_loopback(host):
-    return host in ("localhost", "::1") or host.startswith("127.")
-
-
 def main():
     global PORT, DB_PATH, LOCAL
     import argparse
     ap = argparse.ArgumentParser(description="StreamTube: a YouTube front end that plays through streamlink.")
     ap.add_argument("--port", type=int, default=PORT, help="HTTP port (default %(default)s, or $STREAMTUBE_PORT)")
-    ap.add_argument("--host", default="0.0.0.0" if AUTH else "127.0.0.1",
-                    help="address to listen on (default %(default)s); off-host needs $STREAMTUBE_AUTH")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="address to listen on (default %(default)s); use 0.0.0.0 for other devices on your network")
     ap.add_argument("--db", default=DB_PATH, help="SQLite database file (default %(default)s)")
     args = ap.parse_args()
-    if not AUTH and not is_loopback(args.host):
-        sys.exit(f"Refusing to listen on {args.host} without a password: set STREAMTUBE_AUTH=user:password")
     PORT, DB_PATH = args.port, args.db
     init_db()
     load_yt_state()
@@ -3939,10 +4025,7 @@ def main():
         LOCAL = "127.0.0.1" if args.host in ("0.0.0.0", "localhost") else "[::1]" if args.host == "::" else args.host
     except OSError as e:
         sys.exit(f"Can't listen on {args.host}:{PORT}: {e}\nAnother StreamTube is probably running; or use --port.")
-    print(f"StreamTube on http://{'localhost' if is_loopback(args.host) else args.host}:{PORT}  (db: {DB_PATH})",
-          file=sys.stderr)
-    if AUTH:
-        print("HTTP Basic auth enabled", file=sys.stderr)
+    print(f"StreamTube on http://{args.host}:{PORT}  (db: {DB_PATH})", file=sys.stderr)
     threading.Thread(target=refresh_loop, daemon=True).start()
     threading.Thread(target=live_loop, daemon=True).start()
     if settings()["refresh_startup"] and not yt_blocked():

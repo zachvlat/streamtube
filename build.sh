@@ -43,7 +43,7 @@ fi
 # staticx refuses libraries with a built-in search path (Alpine's sqlite has one): bundle cleaned copies
 LIBS="$(cd "$B" && pwd)/lib"
 mkdir -p "$LIBS"
-for so in $(python3 -c 'import sysconfig; print(sysconfig.get_config_var("DESTSHARED"))')/*.so; do
+for so in $("$B/venv/bin/python" -c 'import sysconfig; d=sysconfig.get_config_var("DESTSHARED"); print(f"{d}/*.so" if d else "")'); do
   ldd "$so" 2>/dev/null || true
 done | awk '$3 ~ "^/" {print $3}' | sort -u | while read -r lib; do
   if [ -n "$(patchelf --print-rpath "$lib")" ]; then

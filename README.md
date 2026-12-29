@@ -1,6 +1,6 @@
 # StreamTube
 
-A YouTube front end that plays videos through streamlink. It's a single Python file using only the Python standard library; at runtime it shells out to external tools.
+A YouTube front end that plays videos through embeded, yt-dl and streamlink. It's a single Python file using only the Python standard library; at runtime it shells out to external tools.
 
 **Building it (Linux x86_64/aarch64):** requires `python3` (with `venv`), `curl`, `sha256sum`, and `tar`. `sh build.sh` makes `dist/streamtube-linux-<arch>` for the machine you run it on (PyInstaller can't cross-compile). For both architectures, run the **build** workflow in GitHub Actions (or push a tag like `v1.0`, which also attaches both files to a release); it runs `python3 test_app.py` first. Under WSL, build from a Linux path for speed: `BUILD_DIR=/tmp/stb sh build.sh`. The built binary bundles ffmpeg, streamlink, yt-dlp, and certifi; for HD formats that need YouTube JavaScript challenge solving, it still needs a JS runtime supported by yt-dlp (for example `deno`) on `PATH`.
 
@@ -22,9 +22,8 @@ For HD formats that need YouTube JavaScript challenge solving, install a JS runt
 | Command line | Environment | Default | |
 |---|---|---|---|
 | `--port` | `STREAMTUBE_PORT` | `8765` | HTTP port |
-| `--host` | | `127.0.0.1` (`0.0.0.0` with a password) | address to listen on |
+| `--host` | | `127.0.0.1` | address to listen on (`0.0.0.0` to allow other devices on your network) |
 | `--db` | `STREAMTUBE_DB` | `./streamtube.db` | SQLite database |
-| | `STREAMTUBE_AUTH` | empty | `user:password` (Basic auth); required off-host |
 | | `STREAMTUBE_REGION` | auto (from YouTube) | e.g. `GR`, `US` |
 | | `STREAMTUBE_LANG` | from region | e.g. `el`, `en` |
 | | `STREAMTUBE_YT_PARALLEL` | `4` | max simultaneous YouTube requests (background work has its own, slower lane) |
@@ -32,6 +31,10 @@ For HD formats that need YouTube JavaScript challenge solving, install a JS runt
 
 Quality, autoplay, resume, SponsorBlock, the live check interval, refresh on startup, the theme and a custom CSS box
 are under **Settings** in the sidebar (stored in the database).
+
+**No login, no password.** StreamTube is meant for one person to open on their own computer and start watching right away.
+It listens on `127.0.0.1` by default, so only this machine can reach it. If you pass `--host 0.0.0.0` to use it from
+another device, do so only on a network you trust: anyone who can reach that port has full access to your data and settings.
 
 ## Features
 
