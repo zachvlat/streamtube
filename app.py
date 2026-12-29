@@ -1411,7 +1411,7 @@ a.sub:hover{color:var(--fg)}
 .menu>div>*{display:flex;gap:16px;align-items:center;width:100%;padding:8px 16px;border:0;background:none;cursor:pointer;
  text-align:left;white-space:nowrap}
 .menu>div>*:hover{background:var(--hover)}
-.watch{display:flex;gap:24px;padding-top:24px;max-width:1754px;margin:0 auto}
+.watch{display:flex;gap:24px;padding-top:24px;margin:0 auto}
 html.watch{display:block}
 .primary{flex:1;min-width:0}
 .secondary{width:402px;flex:none}
