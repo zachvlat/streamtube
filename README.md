@@ -15,6 +15,11 @@ python3 -m venv ~/.venvs/streamtube
 python3 app.py --port 8765
 ```
 
+For servers you 'll propably need to put the host:
+```sh
+./streamtube --host 0.0.0.0 --port 8765 &
+```
+
 For HD formats that need YouTube JavaScript challenge solving, install a JS runtime supported by yt-dlp (for example `deno`) and install `yt-dlp-ejs` in the same venv.
 
 ## Build binaries
