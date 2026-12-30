@@ -105,3 +105,43 @@ If you get blocked anyway: refresh less often and avoid opening many videos in a
 
 At startup StreamTube asks YouTube which country (`GL`) it assigns to your IP and picks the language from it, for the
 API requests and date formats. Set `STREAMTUBE_REGION` / `STREAMTUBE_LANG` to override.
+
+## Theme edit
+
+You can use this template to get start on and replace any color you want:
+```css
+:root {
+    --bg: #fff;
+    --fg: #0f0f0f;
+    --mut: #606060;
+    --chip: #0000000d;
+    --chip-h: #0000001a;
+    --line: #0000001a;
+    --hover: #0000000d;
+    --acc: #ff0033;
+    --inv: #0f0f0f;
+    --inv-fg: #fff;
+    --sb: #f8f8f8;
+    --sbb: #d3d3d3;
+    --pop: #fff;
+    --link: #065fd4
+}
+
+@media (prefers-color-scheme:dark) {
+    :root {
+        --bg: #0f0f0f;
+        --fg: #f1f1f1;
+        --mut: #aaa;
+        --chip: #ffffff1a;
+        --chip-h: #ffffff33;
+        --line: #ffffff33;
+        --hover: #ffffff1a;
+        --inv: #f1f1f1;
+        --inv-fg: #0f0f0f;
+        --sb: #222;
+        --sbb: #303030;
+        --pop: #282828;
+        --link: #3ea6ff
+    }
+}
+```
