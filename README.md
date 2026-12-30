@@ -17,6 +17,18 @@ python3 app.py --port 8765
 
 For HD formats that need YouTube JavaScript challenge solving, install a JS runtime supported by yt-dlp (for example `deno`) and install `yt-dlp-ejs` in the same venv.
 
+## Build binaries
+```sh
+./build.sh
+```
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+(aarch with emulation)
+```sh
+wsl -e sh -c 'docker info >/dev/null 2>&1 || (nohup dockerd >/tmp/dockerd.log 2>&1 & i=0; while [ $i -lt 30 ] && ! docker info >/dev/null 2>&1; do sleep 1; i=$((i+1)); done); docker run --rm --privileged tonistiigi/binfmt --install arm64 >/dev/null && docker run --rm --platform linux/arm64 -v /streamtube:/src -w /src ubuntu:24.04 sh -c "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv curl ca-certificates xz-utils build-essential scons patchelf >/dev/null && BUILD_DIR=/tmp/stb-arm64 sh build.sh"'
+```
+
 ## Options
 
 | Command line | Environment | Default | |
