@@ -28,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 Linux (aarch with emulation)
 ```sh
-wsl -e sh -c 'docker info >/dev/null 2>&1 || (nohup dockerd >/tmp/dockerd.log 2>&1 & i=0; while [ $i -lt 30 ] && ! docker info >/dev/null 2>&1; do sleep 1; i=$((i+1)); done); docker run --rm --privileged tonistiigi/binfmt --install arm64 >/dev/null && docker run --rm --platform linux/arm64 -v /streamtube:/src -w /src ubuntu:24.04 sh -c "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv curl ca-certificates xz-utils build-essential scons patchelf >/dev/null && BUILD_DIR=/tmp/stb-arm64 sh build.sh"'
+wsl -e sh -c 'docker info >/dev/null 2>&1 || (nohup dockerd >/tmp/dockerd.log 2>&1 & i=0; while [ $i -lt 30 ] && ! docker info >/dev/null 2>&1; do sleep 1; i=$((i+1)); done); docker run --rm --privileged tonistiigi/binfmt --install arm64 >/dev/null && docker run --rm --platform linux/arm64 -v /streamtube:/src -w /src ubuntu:24.04 sh -c "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv libpython3.12 curl ca-certificates xz-utils build-essential scons patchelf >/dev/null && BUILD_DIR=/tmp/stb-arm64 sh build.sh"'
 ```
 
 ## Options
