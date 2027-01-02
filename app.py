@@ -468,7 +468,7 @@ THEMES = {
     "custom": {},  # the user's own CSS on top of auto
 }
 SETTINGS_DEFAULTS = {
-    "method": "auto", "quality": "auto", "autoplay": True, "resume": True, "sponsor": "sponsor",
+    "method": "embed", "quality": "auto", "autoplay": True, "resume": True, "sponsor": "sponsor",
     "live_minutes": 30, "refresh_startup": False,
     "theme": "auto", "custom_css": "",
 }
@@ -520,7 +520,7 @@ def load_settings():
     if CFG["quality"] not in QUALITIES:
         CFG["quality"] = "auto"
     if CFG["method"] not in METHODS:
-        CFG["method"] = "auto"
+        CFG["method"] = "embed"
 
 
 def save_settings(new):
@@ -1424,6 +1424,8 @@ html.watch{display:block}
 .player .err{color:#fff;padding:24px;text-align:center}
 h1.vt{font-size:20px;font-weight:700;line-height:28px;margin:12px 0 0}
 .owner{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}
+.ident{display:flex;align-items:center;gap:12px;min-width:0}
+.ident:hover .who b{text-decoration:underline}
 .who{display:flex;flex-direction:column;margin-right:12px;min-width:0}
 .who b{font-size:16px;font-weight:500}
 .who .sub{font-size:12px;line-height:18px}
@@ -1586,15 +1588,8 @@ dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:24px}
 .ipanel h2{font-size:17px;margin:0 0 4px}
 .ipanel .sub{white-space:normal;margin-bottom:12px}
 .ihint{font-size:12px;color:var(--mut);margin-top:8px}
-.ichart{width:100%;height:auto;display:block;overflow:visible}
-.ichart text{font:11px Roboto,Arial,sans-serif;fill:var(--mut)}
-.ichart .gridline{stroke:var(--line);stroke-width:1}
-.ichart .bar{fill:var(--acc);transition:opacity .15s;pointer-events:none}
-.ichart .hit{fill:transparent;cursor:crosshair}
-.ichart .hit:hover{fill:var(--hover)}
 .idist{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
-.idonut{width:132px;height:132px;flex:none}
-.idonut text{font-size:5px;fill:var(--fg);font-weight:700}
+.ipie{width:132px;height:132px;flex:none}
 .ilegend{flex:1;min-width:220px;display:flex;flex-direction:column;gap:8px}
 .ilerow{display:flex;align-items:center;gap:10px;font-size:13px;min-width:0}
 .idot{width:10px;height:10px;border-radius:50%;flex:none}
@@ -1859,11 +1854,6 @@ if(CH)(async function(){
   }
 })();
 if('serviceWorker' in navigator)addEventListener('load',()=>navigator.serviceWorker.register('/sw.js',{scope:'/'}).catch(()=>{}));
-let INSTALL=null;
-const IB=document.getElementById('install');
-addEventListener('beforeinstallprompt',e=>{e.preventDefault();INSTALL=e;if(IB)IB.hidden=false});
-addEventListener('appinstalled',()=>{INSTALL=null;if(IB)IB.hidden=true});
-if(IB)IB.onclick=()=>{if(INSTALL){INSTALL.prompt();INSTALL=null;IB.hidden=true}};
 """
 
 ICONS = {
@@ -1895,7 +1885,6 @@ ICONS = {
                 "c.12.22.37.29.59.22l2.39-.96c.5.39 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41"
                 "l.36-2.54c.59-.24 1.13-.55 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58z"
                 "M12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z",
-    "install": "M11 3h2v8.2l3.3-3.3 1.4 1.4L12 15l-5.7-5.7 1.4-1.4L11 11.2zM5 17h14v2H5z",
 }
 PALETTE = ["#c62828", "#6a1b9a", "#283593", "#0277bd", "#00695c", "#558b2f", "#ef6c00", "#4e342e", "#37474f", "#ad1457"]
 
@@ -2010,8 +1999,7 @@ def page(body, flash="", active="", title="StreamTube", search="", kind=""):
  <a class=logo href="/"><span class=mark></span><span class=lt>StreamTube</span></a></div>
 <form class=search action="/" role=search onsubmit="toast('Searching…',15000)"><input name=search placeholder="Search" value="{esc(search)}" aria-label=Search>
  <button aria-label=Search>{icon('search')}</button></form>
-<div class=r><button id=install class=ib hidden title="Install app">{icon('install')}</button>
- <button class=ib onclick="imp.showModal()" title="Import subscriptions">{icon('upload')}</button>
+<div class=r><button class=ib onclick="imp.showModal()" title="Import subscriptions">{icon('upload')}</button>
  <button class=ib onclick="refreshFeeds()" title="Refresh feeds">{icon('refresh')}</button></div>
 </header>
 <nav class=side>{side}</nav><div class=scrim onclick="toggleNav()"></div>
@@ -2567,6 +2555,14 @@ def find_key(obj, key):
     return None
 
 
+def text_of(obj):
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, dict):
+        return obj.get("simpleText") or "".join(r.get("text", "") for r in obj.get("runs") or [])
+    return ""
+
+
 INNERTUBE_CLIENT = {"clientName": "WEB", "clientVersion": "2.20251020.01.00"}
 
 
@@ -2598,11 +2594,13 @@ def yt_watch_data(vid):
             avatars = {row["id"]: row["avatar"] for row in c.execute("SELECT id, avatar FROM channels")}
 
         vd, mf = player.get("videoDetails") or {}, dig(player, "microformat", "playerMicroformatRenderer") or {}
+        subs_text = text_of(find_key(data, "subscriberCountText"))
         info = None
         if vd.get("videoId"):
             cid = vd.get("channelId", "")
             info = {"id": vid, "title": vd.get("title", vid), "channel_id": cid, "ctitle": vd.get("author", ""),
-                    "cavatar": avatars.get(cid), "subscribed": cid in avatars, "views": int(vd.get("viewCount") or 0),
+                    "cavatar": avatars.get(cid), "subscribed": cid in avatars, "subs": subs_text,
+                    "views": int(vd.get("viewCount") or 0),
                     "published": mf.get("publishDate", ""), "description": vd.get("shortDescription", ""),
                     "duration": int(vd.get("lengthSeconds") or 0),
                     "live": bool(dig(mf, "liveBroadcastDetails", "isLiveNow")), "query": None, "watched": True,
@@ -2824,12 +2822,6 @@ def ifmt_dur(sec):
     return f"{h}h {m:02d}m" if h else f"{m}m {x:02d}s" if m else f"{x}s"
 
 
-def ifmt_short_dur(sec):
-    s = int(round(max(0, sec or 0)))
-    h, m = s // 3600, s % 3600 // 60
-    return f"{h}h" if h else f"{m}m" if m else f"{s}s"
-
-
 def insight_chan(cid, ctitle, chans, cavatars):
     name = ctitle or (chans.get(cid, {}).get("title") if cid else None) or "Unknown channel"
     img = (chans.get(cid, {}).get("avatar") or cavatars.get(cid)) if cid else None
@@ -2959,55 +2951,27 @@ def _i_row(ch, chans, avatars, primary, secondary, rank=""):
             f'<div class=ival>{esc(primary)}</div></a>')
 
 
-def _insights_timeline(day_list, daily):
-    W, H, L, T, B = 1000, 180, 52, 12, 28
-    ph, pw = H - T - B, W - L - 12
-    top = max(daily.values()) * 1.1 or 60
-    n = len(day_list)
-    step = pw / n
-    bw = max(1.0, step * (0.72 if n <= 30 else 0.9))
-    out = [f'<svg class=ichart viewBox="0 0 {W} {H}" role=img aria-label="Daily viewing time">']
-    for f in (0, 0.5, 1):
-        y = T + ph * (1 - f)
-        out.append(f'<line class=gridline x1={L} y1={y:.1f} x2={W-12} y2={y:.1f}/>')
-        out.append(f'<text x={L-6} y={y+4:.1f} text-anchor=end>{ifmt_short_dur(top*f)}</text>')
-    for i, d in enumerate(day_list):
-        v = daily.get(d.isoformat(), 0.0)
-        x = L + i * step
-        h = v / top * ph if v > 0 else 0
-        tip = f'{fmt_date(d.isoformat())} · {ifmt_dur(v)}'
-        out.append(f'<rect class=hit x={x:.1f} y={T} width={step:.1f} height={ph} data-tip="{esc(tip)}"/>')
-        if v > 0:
-            out.append(f'<rect class=bar x={x+(step-bw)/2:.1f} y={T+ph-h:.1f} '
-                       f'width={bw:.1f} height={max(1.5,h):.1f} rx=2/>')
-        else:
-            out.append(f'<rect x={x+(step-bw)/2:.1f} y={T+ph-1:.1f} width={bw:.1f} height=1 '
-                       'rx=.5 fill=var(--line)/>')
-        show = (n <= 7) or (n <= 30 and i % 5 == 0) or (n > 30 and (i == 0 or d.day == 1 or i == n - 1))
-        if show:
-            lbl = d.strftime("%a %d") if n <= 7 else d.strftime("%d %b") if n <= 30 else d.strftime("%b")
-            out.append(f'<text x={x+step/2:.1f} y={H-8} text-anchor=middle>{lbl}</text>')
-    out.append('</svg>')
-    return "".join(out)
-
-
-def _insights_donut(types, total):
-    C = 2 * math.pi * 16
-    parts, off = [], 0.0
+def _insights_pie(types, total):
+    parts, angle = [], -90.0
     for key, label, color in TYPE_LABELS:
         v = types.get(key, 0)
         if v <= 0 or total <= 0:
             continue
-        seg = v / total * C
+        sweep = v / total * 360
         tip = f'{label}: {ifmt_dur(v)} ({v/total*100:.1f}%)'
-        parts.append(f'<circle cx=21 cy=21 r=16 fill=none stroke="{color}" stroke-width=6 '
-                     f'stroke-dasharray="{seg:.2f} {C-seg:.2f}" stroke-dashoffset="{-off:.2f}" '
-                     f'transform="rotate(-90 21 21)" data-tip="{esc(tip)}"/>')
-        off += seg
-    return ('<svg class=idonut viewBox="0 0 42 42" role=img aria-label="Content distribution">'
-            '<circle cx=21 cy=21 r=16 fill=none stroke="var(--chip-h)" stroke-width=6/>'
-            + "".join(parts)
-            + f'<text x=21 y=22 text-anchor=middle dominant-baseline=central>{ifmt_short_dur(total)}</text></svg>')
+        if sweep >= 359.999:
+            parts.append(f'<circle cx=21 cy=21 r=16 fill="{color}" data-tip="{esc(tip)}"/>')
+        else:
+            a0, a1 = math.radians(angle), math.radians(angle + sweep)
+            x0, y0 = 21 + 16 * math.cos(a0), 21 + 16 * math.sin(a0)
+            x1, y1 = 21 + 16 * math.cos(a1), 21 + 16 * math.sin(a1)
+            d = (f'M21 21 L{x0:.2f} {y0:.2f} A16 16 0 {1 if sweep > 180 else 0} 1 '
+                 f'{x1:.2f} {y1:.2f} Z')
+            parts.append(f'<path d="{d}" fill="{color}" data-tip="{esc(tip)}"/>')
+        angle += sweep
+    return ('<svg class=ipie viewBox="0 0 42 42" role=img aria-label="Content distribution">'
+            '<circle cx=21 cy=21 r=16 fill="var(--chip-h)"/>'
+            + "".join(parts) + '</svg>')
 
 
 def _insights_heatmap(hour_day, peak):
@@ -3058,9 +3022,6 @@ def insights_page(q):
         _i_card("Current streak", f"{D['streak']} {'day' if D['streak'] == 1 else 'days'}", "consecutive days"),
         _i_card("Time saved", ifmt_dur(D["saved"]), f"{D['skip_count']} SponsorBlock skips"),
     ]) + '</div>'
-    body += ('<div class=ipanel><h2>Viewing over time</h2>'
-             '<div class=sub>Daily playback time · hover a day for the exact duration</div>'
-             + _insights_timeline(D["day_list"], D["daily"]) + '</div>')
     chans, avatars = D["chans_meta"], D["avatars"]
     dist_rows = "".join(
         f'<div class=ilerow><span class=idot style=background:{color}></span>{esc(label)}'
@@ -3070,7 +3031,7 @@ def insights_page(q):
     body += '<div class=iscols>'
     body += ('<div class=ipanel><h2>Content distribution</h2>'
              '<div class=sub>Actual playback time by video type</div><div class=idist>'
-             + _insights_donut(D["types"], total) + f'<div class=ilegend>{dist_rows}</div></div></div>')
+             + _insights_pie(D["types"], total) + f'<div class=ilegend>{dist_rows}</div></div></div>')
     body += ('<div class=ipanel><h2>Video watching behavior</h2>'
              '<div class=sub>How you consume individual videos</div><div class=icards>'
              + _i_card("Average completion", f'{D["avg_comp"]:.0f}%', "of video duration")
@@ -3277,6 +3238,11 @@ appear, and YouTube picks the quality.</span></label>
 Existing StreamTube data is kept, and importing again adds no duplicates. Only the first ytzero profile is imported.</span></label>
 <div class=row><button class="pill pri">Import backup</button></div>
 </form>
+<form class=set method=post action=/history/clear onsubmit="return confirm('Clear all watch history, progress and insights?')">
+<h2>Clear history</h2>
+<div class=hint>Deletes watch history, resume positions, playback statistics and SponsorBlock skips.</div>
+<div class=row><button class=pill>Clear history</button></div>
+</form>
 <div class=note>StreamTube {VERSION} · {bundled_versions()} · Region: {esc(REGION)} · Language: {esc(LANG)}</div>
 </div>"""
 
@@ -3392,20 +3358,20 @@ def watch_page(q):
     with db() as c:
         subscribed = c.execute("SELECT 1 FROM channels WHERE id=?", (info.get("channel_id") or "",)).fetchone() is not None
     who = info.get("ctitle") or ""
-    face = (f'<a href="{owner}" style="display:contents">{avatar(info.get("channel_id"), who, 40, info.get("cavatar"))}</a>'
-            if who else "")
-    stats = " • ".join(x for x in (fmt_views(info["views"]) if info.get("views") else "", ago(info.get("published"))) if x)
+    face = avatar(info.get("channel_id"), who, 40, info.get("cavatar")) if who else ""
+    ident = (f'<a class=ident href="{owner}">{face}<div class=who><b>{esc(who)}</b>'
+             f'<div class=sub>{esc(info.get("subs") or "")}</div></div></a>' if who else "")
+    stats = " • ".join(x for x in (fmt_views(info.get("views")) if info.get("views") else "",
+                                   fmt_date(info.get("published")) if info.get("published") else "") if x)
     desc = (f"""<div class=desc onclick="this.classList.toggle('open')">
-<b>{esc(fmt_date(info.get('published')))}</b>
+<b>{esc(stats)}</b>
 <div class=dtext>{linkify(info.get('description'))}</div>
-<div class=more>Show more</div></div>""" if info.get("description") or info.get("published") else "")
+<div class=more>Show more</div></div>""" if info.get("description") or info.get("published") or info.get("views") else "")
     body = f"""<div class=watch><div class=primary>
 {player}
 <h1 class="vt">{esc(info.get('title', ''))}</h1>
 <div class=owner>
-{face}
-<div class=who><b>{esc(who)}</b>
-<div class=sub>{stats}</div></div>
+{ident}
 <div class=actions>
 {sub_button(info.get('channel_id'), info.get('ctitle'), info.get('cavatar'), subscribed)}
 <a class=pill href="https://www.youtube.com/watch?v={vid}" target=_blank rel=noopener>{icon('ext')} YouTube</a>
@@ -3675,6 +3641,14 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("DELETE FROM sponsor_skips WHERE vid=?", (vid,))
                     c.execute("UPDATE videos SET watched=0 WHERE id=?", (vid,))
                 return self.redirect("/history", "Removed")
+            if path == "/history/clear":
+                with db_lock, db() as c:
+                    for table in ("history", "progress", "video_meta", "playback", "sponsor_skips"):
+                        c.execute(f"DELETE FROM {table}")
+                    c.execute("UPDATE videos SET watched=0")
+                for v in search_meta.values():
+                    v["watched"] = False
+                return self.redirect("/settings", "History cleared")
             if path in ("/playlist/follow", "/playlist/unfollow"):
                 pid = q.get("id", "")
                 if not PLAYLIST_ID_RE.fullmatch(pid):
@@ -3764,7 +3738,7 @@ class Handler(BaseHTTPRequestHandler):
                 if new["quality"] not in QUALITIES:
                     new["quality"] = "auto"
                 if new["method"] not in METHODS:
-                    new["method"] = "auto"
+                    new["method"] = "embed"
                 if new["theme"] not in THEMES:
                     new["theme"] = "auto"
                 if new["sponsor"] not in SPONSORS:

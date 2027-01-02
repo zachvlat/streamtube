@@ -4,8 +4,8 @@ $ProgressPreference = "SilentlyContinue"
 Set-Location $PSScriptRoot
 $PY_VER = "3.14.11"
 $PY_SHA = "8a4fa1ea5416120d30b6488ac4757cd0ccca3f132e3b7da22d696ccad30090ae"
-$FF_VER = "7.0.2"
-$FF_SHA = "d5308d30872b2739cf53169df61faba8639d39a19b20b91e611c177ef676f64c"
+$FF_VER = "9.1"
+$FF_SHA = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
 $QJS_VER = "0.19.0"
 $QJS_SHA = "b1315b129faab4fd7fa466946289f33446917476e86cbb5ad523124318e6628c"
 $B = if ($env:BUILD_DIR) { $env:BUILD_DIR } else { "build-win" }
@@ -25,7 +25,7 @@ if (-not (Test-Path "$B\python\tools\python.exe")) {
 if (-not (Test-Path "$B\venv\Scripts\python.exe")) { & "$B\python\tools\python.exe" -m venv "$B\venv" }
 $py = "$B\venv\Scripts\python.exe"
 & $py -m pip install -q -U pip==26.3 pyinstaller==6.22.3 `
-    streamlink==8.6.3 yt-dlp==2026.12.12 yt-dlp-ejs==0.9.0 certifi==2026.10.23
+    streamlink==8.7.0 yt-dlp==2026.12.12 yt-dlp-ejs==0.9.0 certifi==2026.10.23
 if ($LASTEXITCODE) { throw "pip failed" }
 
 if (-not (Test-Path "$B\ffmpeg.exe")) {

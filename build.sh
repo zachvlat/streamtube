@@ -2,12 +2,12 @@
 set -eu
 cd "$(dirname "$0")"
 ARCH=$(uname -m)
-FF_VER=7.0.2
+FF_VER=9.1
 QJS_VER=0.19.0
 case "$ARCH" in
-  x86_64) FF=amd64; FF_SHA=abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67
+  x86_64) FF=linux64; FF_SHA=8e44f9d620e35d67e0154112e14c3f54c6653555e7fdd7c941b26bd8b06ac033
     QJS_SHA=a3ccc5e977de30b9441a9100fa07479f2e307330d9df6cd62dec0ea7e14393cb ;;
-  aarch64) FF=arm64; FF_SHA=f4149bb2b0784e30e99bdda85471c9b5930d3402014e934a5098b41d0f7201b1
+  aarch64) FF=linuxarm64; FF_SHA=2e3ffda0a56bea15e3c6af5b831dce542f1be6ebd0c5c5904720a4e41c22ef6c
     QJS_SHA=c2169b136a273bd2663285eced4f6a192ed2d1786bc29e3e24b723dbd4ddbf12 ;;
   *) echo "unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
@@ -16,18 +16,18 @@ mkdir -p "$B" dist
 
 [ -d "$B/venv" ] || python3 -m venv "$B/venv"
 "$B/venv/bin/pip" install -q -U pip==26.3 pyinstaller==6.22.3 staticx==0.14.2 patchelf==0.19.3.0 \
-  streamlink==8.6.3 yt-dlp==2026.12.12 yt-dlp-ejs==0.9.0 certifi==2026.10.23
+  streamlink==8.7.0 yt-dlp==2026.12.12 yt-dlp-ejs==0.9.0 certifi==2026.10.23
 PATH="$(cd "$B" && pwd)/venv/bin:$PATH"
 export PATH
 
 if [ ! -x "$B/ffmpeg" ]; then
   tmp=$(mktemp -d "$B/ffmpeg.XXXXXX")
   curl -fsSL --retry 10 --retry-all-errors --retry-delay 3 \
-    "https://johnvansickle.com/ffmpeg/releases/ffmpeg-$FF_VER-$FF-static.tar.xz" -o "$tmp/ffmpeg.tar.xz"
+    "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n$FF_VER-latest-$FF-gpl-$FF_VER.tar.xz" -o "$tmp/ffmpeg.tar.xz"
   echo "$FF_SHA  $tmp/ffmpeg.tar.xz" | sha256sum -c -
   tar -xJ -C "$tmp" -f "$tmp/ffmpeg.tar.xz"
-  "$tmp"/ffmpeg-*/ffmpeg -version >/dev/null
-  mv "$tmp"/ffmpeg-*/ffmpeg "$B/ffmpeg"
+  "$tmp"/ffmpeg-*/bin/ffmpeg -version >/dev/null
+  mv "$tmp"/ffmpeg-*/bin/ffmpeg "$B/ffmpeg"
   rm -rf "$tmp"
 fi
 
