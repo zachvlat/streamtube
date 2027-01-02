@@ -55,7 +55,7 @@ export LD_LIBRARY_PATH="$LIBS"
 
 "$B/venv/bin/pyinstaller" --onefile --noconfirm --name streamtube \
   --distpath "$B/dist" --workpath "$B/work" --specpath "$B" \
-  --collect-all streamlink --collect-all streamlink_cli --collect-all yt_dlp --collect-all yt_dlp_ejs \
+  --collect-all streamlink --collect-all streamlink_cli --collect-all yt_dlp --collect-all yt_dlp_ejs --collect-submodules attr \
   --add-binary "$(cd "$B" && pwd)/ffmpeg:." --add-binary "$(cd "$B" && pwd)/qjs:." app.py
 
 "$B/venv/bin/staticx" "$B/dist/streamtube" "$B/streamtube-static"

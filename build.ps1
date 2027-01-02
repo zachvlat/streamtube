@@ -44,7 +44,7 @@ if (-not (Test-Path "$B\qjs.exe")) {
 
 & "$B\venv\Scripts\pyinstaller.exe" --onefile --noconfirm --name streamtube `
     --distpath "$B\dist" --workpath "$B\work" --specpath $B `
-    --collect-all streamlink --collect-all streamlink_cli --collect-all yt_dlp --collect-all yt_dlp_ejs `
+    --collect-all streamlink --collect-all streamlink_cli --collect-all yt_dlp --collect-all yt_dlp_ejs --collect-submodules attr `
     --add-binary "$B\ffmpeg.exe;." --add-binary "$B\qjs.exe;." app.py
 if ($LASTEXITCODE) { throw "pyinstaller failed" }
 Copy-Item "$B\dist\streamtube.exe" "dist\streamtube-windows-x86_64.exe" -Force
